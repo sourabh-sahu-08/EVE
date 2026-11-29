@@ -30,6 +30,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,6 +67,11 @@ fun PrivacyPermissionsScreen(
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+    DisposableEffect(context) {
+        viewModel.attachContext(context)
+        onDispose { }
+    }
 
     val isMicGranted = ContextCompat.checkSelfPermission(
         context,
@@ -247,6 +253,37 @@ fun PrivacyPermissionsScreen(
 
             Spacer(modifier = Modifier.height(4.dp))
 
+            // Section 2.5: Always-On Listening Privacy Guarantees (Phase 4)
+            Text(
+                text = "ALWAYS-ON LISTENING PRIVACY",
+                color = TextTertiary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 1.0.sp
+            )
+
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    PrivacyBulletRow(
+                        title = "Local Wake Word Inference",
+                        detail = "\"Hey Eve\" detection runs 100% on-device via sherpa-onnx. No background audio streams to Groq, Gemini, OpenRouter, or Ollama while idle."
+                    )
+                    PrivacyBulletRow(
+                        title = "Command-Only Transmission",
+                        detail = "Only recognized speech captured after a wake phrase or manual mic tap is sent to your configured AI provider."
+                    )
+                    PrivacyBulletRow(
+                        title = "Transparent Microphone Indicator",
+                        detail = "Android's green microphone privacy indicator and a persistent notification remain visible whenever Always-On Listening is enabled."
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
             // Section 3: Data Reset & Purge
             Text(
                 text = "DATA RETENTION & RESET",
@@ -340,5 +377,23 @@ private fun PermissionStatusRow(
                 fontWeight = FontWeight.SemiBold
             )
         }
+    }
+}
+
+@Composable
+private fun PrivacyBulletRow(title: String, detail: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = title,
+            color = TextPrimary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+        Text(
+            text = detail,
+            color = TextSecondary,
+            fontSize = 12.sp,
+            lineHeight = 16.sp
+        )
     }
 }

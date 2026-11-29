@@ -1,5 +1,6 @@
 package com.eve.assistant
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -9,14 +10,42 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import com.eve.assistant.ui.theme.EVETheme
+import com.eve.assistant.wakeword.WakeWordManager
+import com.eve.assistant.wakeword.WakeWordSettings
+import com.eve.assistant.wakeword.WakeWordState
 
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
 
+    handleAutoStartWakeWord(intent)
+
     enableEdgeToEdge()
     setContent {
-      EVETheme { Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { MainNavigation() } }
+      EVETheme {
+        Surface(
+          modifier = Modifier.fillMaxSize(),
+          color = MaterialTheme.colorScheme.background
+        ) {
+          MainNavigation()
+        }
+      }
+    }
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    handleAutoStartWakeWord(intent)
+  }
+
+  private fun handleAutoStartWakeWord(intent: Intent?) {
+    val autoStart = intent?.getBooleanExtra("auto_start_wake_word", false) == true
+    val settings = WakeWordSettings(this)
+    if (autoStart || (settings.isAlwaysOnEnabled && WakeWordManager.state.value == WakeWordState.IDLE)) {
+      if (settings.isAlwaysOnEnabled) {
+        WakeWordManager.startListening(this)
+      }
     }
   }
 }

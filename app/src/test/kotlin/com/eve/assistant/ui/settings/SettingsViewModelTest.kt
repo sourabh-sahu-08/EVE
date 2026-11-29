@@ -1,8 +1,14 @@
 package com.eve.assistant.ui.settings
 
 import com.eve.assistant.ui.home.FakeTextToSpeechEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -10,21 +16,30 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class SettingsViewModelTest {
 
+    private val testDispatcher = StandardTestDispatcher()
     private lateinit var fakeTtsEngine: FakeTextToSpeechEngine
     private lateinit var viewModel: SettingsViewModel
 
     @Before
     fun setUp() {
+        Dispatchers.setMain(testDispatcher)
         fakeTtsEngine = FakeTextToSpeechEngine()
         viewModel = SettingsViewModel(fakeTtsEngine)
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
     }
 
     @Test
     fun initialState_hasSensibleDefaults() = runTest {
         val state = viewModel.uiState.first()
-        assertTrue(state.isWakeWordEnabled)
+        // Always-On listening must require explicit user opt-in (Android 15 FGS rules)
+        assertFalse(state.isWakeWordEnabled)
         assertTrue(state.isHapticFeedbackEnabled)
         assertFalse(state.isFloatingOverlayEnabled)
         assertEquals(VoicePersonality.NOVA, state.selectedVoice)
@@ -34,6 +49,9 @@ class SettingsViewModelTest {
 
     @Test
     fun toggles_updateStateCorrectly() = runTest {
+        viewModel.setWakeWordEnabled(true)
+        assertTrue(viewModel.uiState.value.isWakeWordEnabled)
+
         viewModel.setWakeWordEnabled(false)
         assertFalse(viewModel.uiState.value.isWakeWordEnabled)
 
@@ -72,12 +90,12 @@ class SettingsViewModelTest {
     @Test
     fun resetToDefaults_restoresDefaults() = runTest {
         viewModel.selectVoice(VoicePersonality.SOL)
-        viewModel.setWakeWordEnabled(false)
+        viewModel.setWakeWordEnabled(true)
         viewModel.resetToDefaults()
 
         val state = viewModel.uiState.value
         assertEquals(VoicePersonality.NOVA, state.selectedVoice)
-        assertTrue(state.isWakeWordEnabled)
+        assertFalse(state.isWakeWordEnabled)
         assertEquals(VoicePersonality.NOVA, fakeTtsEngine.selectedPersonality)
     }
 }

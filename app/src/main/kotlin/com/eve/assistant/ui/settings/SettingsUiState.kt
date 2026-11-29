@@ -1,5 +1,7 @@
 package com.eve.assistant.ui.settings
 
+import com.eve.assistant.wakeword.WakeWordState
+
 /**
  * Available synthetic voice personalities for EVE.
  */
@@ -18,10 +20,14 @@ enum class VoicePersonality(
  */
 data class SettingsUiState(
     // Assistant Settings
-    val isWakeWordEnabled: Boolean = true,
+    val isWakeWordEnabled: Boolean = false,
     val isHapticFeedbackEnabled: Boolean = true,
     val isFloatingOverlayEnabled: Boolean = false,
     val isContinuousListeningEnabled: Boolean = false,
+
+    // Phase 4: Wake Word Always-On state
+    val wakeWordState: WakeWordState = WakeWordState.IDLE,
+    val wakeWordError: String? = null,
 
     // Voice Settings
     val selectedVoice: VoicePersonality = VoicePersonality.NOVA,
@@ -37,7 +43,7 @@ data class SettingsUiState(
     val isAnonymousTelemetryEnabled: Boolean = false,
 
     // System Telemetry
-    val appVersion: String = "1.0.0-phase2",
+    val appVersion: String = "1.0.0-phase4",
     val engineStatus: String = "Neural Voice Pipeline Ready",
     val architecture: String = "Clean Architecture + MVVM"
 )

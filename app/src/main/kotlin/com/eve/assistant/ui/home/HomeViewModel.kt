@@ -3,7 +3,6 @@ package com.eve.assistant.ui.home
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.eve.assistant.audio.RecognitionStatus
 import com.eve.assistant.audio.SpeechEngine
 import com.eve.assistant.audio.SpeechEvent
 import com.eve.assistant.audio.SpeechRecognitionManager
@@ -14,7 +13,11 @@ import com.eve.assistant.data.model.AssistantResult
 import com.eve.assistant.data.model.ChatMessage
 import com.eve.assistant.data.repository.AssistantRepository
 import com.eve.assistant.data.repository.DefaultAssistantRepository
+import com.eve.assistant.wakeword.VoiceSessionManager
+import com.eve.assistant.wakeword.WakeWordManager
+import com.eve.assistant.wakeword.WakeWordState
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,8 +30,7 @@ import java.util.Locale
 
 /**
  * ViewModel orchestrating real voice interaction (STT and TTS) and multi-provider AI routing for EVE.
- * Enforces explicit finite state transitions, handles audio RMS modulation,
- * coordinates bounded fallback (Groq -> Gemini -> OpenRouter -> Ollama), and safeguards lifecycle.
+ * Phase 4: integrates VoiceSessionManager for wake-word -> speech -> TTS -> wake-word cycle.
  */
 class HomeViewModel(
     private var speechManager: SpeechEngine? = null,
@@ -47,7 +49,11 @@ class HomeViewModel(
     private var speechJob: Job? = null
     private var ttsJob: Job? = null
     private var aiJob: Job? = null
+    private var micHandoffJob: Job? = null
     private val conversationHistory = mutableListOf<ChatMessage>()
+
+    private var appContext: Context? = null
+    private var voiceSessionManager: VoiceSessionManager? = null
 
     init {
         speechManager?.let { bindSpeechManager(it) }
@@ -58,17 +64,24 @@ class HomeViewModel(
      * Attaches speech and TTS managers dynamically from UI context if not injected via constructor.
      */
     fun attachContext(context: Context) {
-        val appContext = context.applicationContext
+        val ctx = context.applicationContext
+        appContext = ctx
         if (speechManager == null) {
-            val sm = SpeechRecognitionManager(appContext)
+            val sm = SpeechRecognitionManager(ctx)
             speechManager = sm
             bindSpeechManager(sm)
             _uiState.update { it.copy(isRecognitionAvailable = sm.isAvailable()) }
         }
         if (ttsManager == null) {
-            val tm = TextToSpeechManager(appContext)
+            val tm = TextToSpeechManager(ctx)
             ttsManager = tm
             bindTtsManager(tm)
+        }
+        if (voiceSessionManager == null) {
+            voiceSessionManager = VoiceSessionManager(
+                context = ctx,
+                onWakeWordDetected = { startVoiceInteraction() }
+            ).also { it.start() }
         }
     }
 
@@ -83,6 +96,7 @@ class HomeViewModel(
         speechJob?.cancel()
         ttsJob?.cancel()
         aiJob?.cancel()
+        micHandoffJob?.cancel()
         this.speechManager = speech
         this.ttsManager = tts
         this.assistantRepository = repository
@@ -181,6 +195,8 @@ class HomeViewModel(
                         audioRmsLevel = 0f
                     )
                 }
+                // Resume wake word listening if enabled so user can try "Hey Eve" again
+                voiceSessionManager?.onInteractionComplete()
             }
         }
     }
@@ -239,6 +255,7 @@ class HomeViewModel(
                             lastEveResponse = "I apologize, but all zero-cost AI providers are currently unavailable or in rate-limit cooldown. Please try again shortly."
                         )
                     }
+                    voiceSessionManager?.onInteractionComplete()
                 }
             }
         }
@@ -261,6 +278,8 @@ class HomeViewModel(
                         statusMessage = "Neural Engine Ready"
                     )
                 }
+                // Phase 4: resume wake word capture after TTS finishes
+                voiceSessionManager?.onInteractionComplete()
             }
             is TtsEvent.Error -> {
                 _uiState.update {
@@ -270,6 +289,7 @@ class HomeViewModel(
                         statusMessage = "TTS Error"
                     )
                 }
+                voiceSessionManager?.onInteractionComplete()
             }
         }
     }
@@ -291,7 +311,6 @@ class HomeViewModel(
                 startVoiceInteraction()
             }
             EveState.LISTENING -> {
-                // Cancel/stop listening
                 speechManager?.stopListening()
                 _uiState.update {
                     it.copy(
@@ -301,10 +320,11 @@ class HomeViewModel(
                         partialTranscript = null
                     )
                 }
+                voiceSessionManager?.onInteractionComplete()
             }
             EveState.THINKING -> {
-                // Cancel thinking / AI request
                 aiJob?.cancel()
+                micHandoffJob?.cancel()
                 speechManager?.cancel()
                 _uiState.update {
                     it.copy(
@@ -313,9 +333,9 @@ class HomeViewModel(
                         audioRmsLevel = 0f
                     )
                 }
+                voiceSessionManager?.onInteractionComplete()
             }
             EveState.SPEAKING -> {
-                // Interrupt speech immediately
                 ttsManager?.stop()
                 _uiState.update {
                     it.copy(
@@ -323,9 +343,9 @@ class HomeViewModel(
                         statusMessage = "Speech interrupted"
                     )
                 }
+                voiceSessionManager?.onInteractionComplete()
             }
             EveState.ERROR -> {
-                // Clear error and reset
                 _uiState.update {
                     it.copy(
                         eveState = EveState.IDLE,
@@ -334,6 +354,7 @@ class HomeViewModel(
                         audioRmsLevel = 0f
                     )
                 }
+                voiceSessionManager?.onInteractionComplete()
             }
         }
     }
@@ -363,7 +384,19 @@ class HomeViewModel(
                 audioRmsLevel = 0f
             )
         }
-        sm.startListening()
+
+        val ctx = appContext
+        if (ctx != null && WakeWordManager.state.value == WakeWordState.LISTENING) {
+            // Pause WakeWordService first when user taps mic manually so AudioRecord releases cleanly
+            WakeWordManager.pauseForSpeechRecognition(ctx)
+            micHandoffJob?.cancel()
+            micHandoffJob = viewModelScope.launch {
+                delay(120)
+                sm.startListening()
+            }
+        } else {
+            sm.startListening()
+        }
     }
 
     fun onPermissionDenied() {
@@ -436,12 +469,14 @@ class HomeViewModel(
     }
 
     /**
-     * Cleans up ongoing sessions when app is backgrounded to prevent microphone leakage.
+     * Cleans up interactive UI-bound sessions when app is backgrounded.
+     * Does NOT stop WakeWordService — that persists independently as a foreground service.
      */
     fun onAppBackgrounded() {
         speechManager?.cancel()
         ttsManager?.stop()
         aiJob?.cancel()
+        micHandoffJob?.cancel()
         if (_uiState.value.eveState == EveState.LISTENING || _uiState.value.eveState == EveState.SPEAKING) {
             _uiState.update {
                 it.copy(
@@ -451,6 +486,7 @@ class HomeViewModel(
                 )
             }
         }
+        voiceSessionManager?.onInteractionComplete()
     }
 
     override fun onCleared() {
@@ -458,6 +494,8 @@ class HomeViewModel(
         speechJob?.cancel()
         ttsJob?.cancel()
         aiJob?.cancel()
+        micHandoffJob?.cancel()
+        voiceSessionManager?.stop()
         speechManager?.destroy()
         ttsManager?.shutdown()
         speechManager = null

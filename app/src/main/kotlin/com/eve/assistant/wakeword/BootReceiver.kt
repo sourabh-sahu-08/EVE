@@ -1,0 +1,64 @@
+package com.eve.assistant.wakeword
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import androidx.core.app.NotificationCompat
+import com.eve.assistant.MainActivity
+import com.eve.assistant.R
+import android.util.Log
+
+private const val TAG = "BootReceiver"
+private const val CHANNEL_ID = "eve_boot_channel"
+private const val NOTIF_ID = 1002
+
+/**
+ * Receives BOOT_COMPLETED and, if Always-On Listening was enabled before reboot,
+ * posts a notification asking the user to re-open EVE to restart listening.
+ *
+ * Android 15 prohibits starting a microphone foreground service directly from
+ * BOOT_COMPLETED, so we cannot auto-restart the service here.
+ */
+class BootReceiver : BroadcastReceiver() {
+
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        Log.d(TAG, "Boot completed received")
+
+        val settings = WakeWordSettings(context)
+        if (!settings.isAlwaysOnEnabled) return
+
+        // Post a notification — user must tap to reopen EVE and restart listening
+        postRestartNotification(context)
+    }
+
+    private fun postRestartNotification(context: Context) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(CHANNEL_ID, "EVE Boot Reminder", NotificationManager.IMPORTANCE_DEFAULT)
+        nm.createNotificationChannel(channel)
+
+        val openPi = PendingIntent.getActivity(
+            context, 0,
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra("auto_start_wake_word", true)
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+        val notif = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle("EVE: Tap to restart listening")
+            .setContentText("Always-on listening stopped after reboot. Tap to re-enable.")
+            .setContentIntent(openPi)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .build()
+
+        nm.notify(NOTIF_ID, notif)
+        Log.i(TAG, "Boot restart notification posted")
+    }
+}
