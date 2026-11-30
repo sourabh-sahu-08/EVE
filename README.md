@@ -10,7 +10,7 @@
 - **Wake Phrase**: *"Hey Eve"*
 - **Package**: `com.eve.assistant`
 - **Minimum SDK**: API 24 (Android 7.0 Nougat)
-- **Target SDK**: API 36
+- **Target SDK**: API 37
 
 ---
 
@@ -52,8 +52,7 @@ EVE is designed to feel like an ambient, highly responsive personal AI rather th
 
 5. **Privacy & Permissions (`PrivacyPermissionsScreen.kt`)**:
    - Granular Android runtime permission status (`RECORD_AUDIO`, `POST_NOTIFICATIONS`).
-   - Cloud sync and anonymous telemetry switches.
-   - Local conversation cache purge and factory reset dialog.
+   - Local conversation data controls and privacy guidance.
 
 ---
 
@@ -101,15 +100,27 @@ com.eve.assistant/
 ```
 
 ### Verification Status
-- **Unit Tests**: 12/12 passing (`HomeViewModelTest`, `HistoryViewModelTest`, `SettingsViewModelTest`).
-- **Build Output**: `app/build/outputs/apk/debug/app-debug.apk` (12.1 MB).
-- **Device Verification**: Validated on physical device `moto g64 5G` running Android 15.
+- **Android**: `:app:compileDebugKotlin`, `testDebugUnitTest`, and `:app:assembleDebug` passed on 2026-11-30. The debug APK is 72,953,479 bytes.
+- **Backend**: `npm test` passed (12/12) and `npm run build` passed.
+- **Physical device**: ADB found no connected devices. No Moto G64 integration or locked-screen tests were performed.
+- **Wake phrase**: sherpa-onnx supports custom open-vocabulary keywords, but the bundled GigaSpeech weights have no model-specific redistribution grant in this repository. No detection performance claims are made.
+
+See [ENGINEERING_AUDIT.md](ENGINEERING_AUDIT.md) for the takeover inventory, verification details, known gaps, and security findings. Test/build output verifies compilation and host unit tests; it does not establish microphone accuracy or real Android tool behavior.
 
 ---
 
 ## 🗺️ Project Roadmap
 
-- [x] **Phase 1: UI & Visual Identity** — Complete design system, 5 core screens, animations, and MVVM architecture.
-- [ ] **Phase 2: Speech & Audio Pipeline** — Wake-word detection engine, audio recording pipeline, and speech-to-text.
-- [ ] **Phase 3: Backend & AI Engine** — Node.js + Express + TypeScript server integration, LLM streaming, and TTS.
-- [ ] **Phase 4: Production Hardening & Release** — End-to-end tests, performance profiling, and release build.
+- [x] **Phase 0: Android foundation** — Gradle/Kotlin/Compose app foundation and Android manifest.
+- [x] **Phase 1: Compose UI** — Home, history, settings, voice, and privacy screens.
+- [x] **Phase 2: Speech and TTS** — Android SpeechRecognizer and TextToSpeech integrations.
+- [x] **Phase 3: Multi-provider AI** — Express/TypeScript backend for Groq, Gemini, OpenRouter, and Ollama, with zero-cost model allowlisting and usage persistence.
+- [~] **Phase 4: Always-on wake word** — sherpa-onnx offline keyword spotter and microphone foreground service are implemented; confidence handling, model provenance/licensing, and physical accuracy remain unverified.
+- [~] **Phase 5: On-device tools** — Explicit local intent/tool classes cover device information, app/settings/website launches, alarms, sharing, notes, and scheduled notifications. Android action and notification delivery need Moto G64 verification.
+- [~] **Phase 6: Conversation memory and usage** — Conversation history persists locally, and separate user-approved semantic memories support edit/delete/export/clear with lexical retrieval. Backend usage metrics persist to JSON; app restart and physical-device persistence still need validation.
+
+`[~]` means implemented in part with the listed limitations. Semantic memories are opt-in and separate from conversation history. Voice reminders accept a relative time or `YYYY-MM-DD HH:MM` local time and support cancel/reschedule of the next pending reminder. Android may defer delivery; notification delivery and reboot restoration still need physical-device validation. See [ENGINEERING_AUDIT.md](ENGINEERING_AUDIT.md) for detail and setup.
+
+## Backend connection
+
+In Settings, use `http://127.0.0.1:3000` with USB debugging after running `adb reverse tcp:3000 tcp:3000` on the laptop. For development Wi-Fi, configure a private LAN URL in Settings and configure `backend/.env` with `HOST=0.0.0.0` plus a strong `EVE_API_KEY`; access is refused over LAN without a key. Android stores the device's personal key encrypted in Android Keystore. The debug build permits HTTP development addresses; production builds require HTTPS for non-loopback endpoints. Keep the backend behind a trusted network/firewall.
