@@ -17,3 +17,9 @@ data object VoiceSettingsKey : NavKey
 
 @Serializable
 data object PrivacyPermissionsKey : NavKey
+
+@Serializable
+data object UsageKey : NavKey
+
+@Serializable
+data object CallManagementKey : NavKey

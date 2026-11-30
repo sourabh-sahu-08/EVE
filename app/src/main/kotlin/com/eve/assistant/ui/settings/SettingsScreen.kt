@@ -1,6 +1,7 @@
 package com.eve.assistant.ui.settings
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -19,12 +20,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -34,10 +37,14 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,6 +52,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -71,11 +79,14 @@ fun SettingsScreen(
     onNavigateBack: () -> Unit,
     onNavigateToVoiceSettings: () -> Unit,
     onNavigateToPrivacy: () -> Unit,
+    onNavigateToUsage: () -> Unit = {},
+    onNavigateToCallManagement: () -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: SettingsViewModel
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    var confirmClearMemory by remember { mutableStateOf(false) }
 
     DisposableEffect(context) {
         viewModel.attachContext(context)
@@ -99,6 +110,10 @@ fun SettingsScreen(
             viewModel.onWakeWordPermissionDenied()
         }
     }
+
+    val reminderNotificationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { viewModel.refreshPermissions(context) }
 
     fun requestEnableWakeWord() {
         val micGranted = ContextCompat.checkSelfPermission(
@@ -166,6 +181,53 @@ fun SettingsScreen(
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            Text("PRIVATE SEMANTIC MEMORY", color = TextTertiary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Only facts you explicitly add here are saved. Matching facts may be included with relevant AI requests.", color = TextSecondary, fontSize = 11.sp)
+                    OutlinedTextField(value = uiState.memoryDraft, onValueChange = viewModel::setMemoryDraft,
+                        modifier = Modifier.fillMaxWidth(), label = { Text(if (uiState.editingMemoryId == null) "Add an approved memory" else "Edit memory") })
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = viewModel::saveMemory, enabled = uiState.memoryDraft.isNotBlank()) { Text(if (uiState.editingMemoryId == null) "Save memory" else "Save edit") }
+                        OutlinedButton(onClick = { val text = viewModel.exportedMemories(); if (text.isNotBlank()) { val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager; cm.setPrimaryClip(android.content.ClipData.newPlainText("EVE memories", text)) } }) { Text("Export") }
+                        OutlinedButton(onClick = { confirmClearMemory = true }, enabled = uiState.memories.isNotEmpty()) { Text("Clear all") }
+                    }
+                    uiState.memories.forEach { memory ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(memory.text, color = TextPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                            Text("Edit", color = ElectricCyan, modifier = Modifier.padding(6.dp).clip(RoundedCornerShape(4.dp)).clickable { viewModel.editMemory(memory.id) })
+                            Text("Delete", color = StateError, modifier = Modifier.padding(6.dp).clickable { viewModel.deleteMemory(memory.id) })
+                        }
+                    }
+                }
+            }
+            if (confirmClearMemory) AlertDialog(onDismissRequest = { confirmClearMemory = false }, title = { Text("Clear all saved memories?") },
+                text = { Text("This permanently removes every approved memory from this device.") },
+                confirmButton = { Button(onClick = { viewModel.clearMemories(); confirmClearMemory = false }) { Text("Clear") } },
+                dismissButton = { OutlinedButton(onClick = { confirmClearMemory = false }) { Text("Cancel") } })
+
+            Text("BACKEND CONNECTION", color = TextTertiary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = uiState.backendUrl, onValueChange = viewModel::updateBackendUrl,
+                        modifier = Modifier.fillMaxWidth(), label = { Text("Backend URL") }, singleLine = true)
+                    OutlinedTextField(value = uiState.backendKey, onValueChange = viewModel::updateBackendKey,
+                        modifier = Modifier.fillMaxWidth(), label = { Text("Personal backend key") }, singleLine = true,
+                        visualTransformation = PasswordVisualTransformation())
+                    Text("USB: http://127.0.0.1:3000 (run adb reverse tcp:3000 tcp:3000). Wi-Fi: use the laptop's private LAN IP. Production requires HTTPS.", color = TextSecondary, fontSize = 11.sp)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(uiState.backendStatus, color = if (uiState.backendStatus == "Connected") StateSuccess else TextSecondary, fontSize = 12.sp)
+                        Button(onClick = viewModel::checkBackend) { Text("Save & check") }
+                    }
+                    Text("The personal access key is encrypted with Android Keystore on this device.", color = TextTertiary, fontSize = 10.sp)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !uiState.isNotificationPermissionGranted) {
+                        OutlinedButton(onClick = { reminderNotificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }) {
+                            Text("Enable reminder notifications")
+                        }
+                    }
+                }
+            }
+
             // Section 1: Sub-category Links
             Text(
                 text = "SPECIALIZED CONFIGURATION",
@@ -187,6 +249,20 @@ fun SettingsScreen(
                 title = "Privacy & Permissions",
                 subtitle = "Microphone access, telemetry, and on-device data",
                 onClick = onNavigateToPrivacy
+            )
+
+            NavigationLinkCard(
+                icon = EveIcons.Speed,
+                title = "Zero-Cost AI Usage",
+                subtitle = "Provider latency, token totals, and ₹0/month verification",
+                onClick = onNavigateToUsage
+            )
+
+            NavigationLinkCard(
+                icon = EveIcons.Phone,
+                title = "Call Management & Dialer",
+                subtitle = "Default phone dialer, contacts, recent calls, and voice calling",
+                onClick = onNavigateToCallManagement
             )
 
             Spacer(modifier = Modifier.height(4.dp))

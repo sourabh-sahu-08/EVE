@@ -1,6 +1,7 @@
 package com.eve.assistant.ui.settings
 
 import com.eve.assistant.wakeword.WakeWordState
+import com.eve.assistant.data.local.SemanticMemory
 
 /**
  * Available synthetic voice personalities for EVE.
@@ -39,11 +40,14 @@ data class SettingsUiState(
     // Privacy & Permissions
     val isMicPermissionGranted: Boolean = true,
     val isNotificationPermissionGranted: Boolean = true,
-    val isCloudSyncEnabled: Boolean = true,
-    val isAnonymousTelemetryEnabled: Boolean = false,
-
     // System Telemetry
-    val appVersion: String = "1.0.0-phase4",
+    val appVersion: String = "1.0.0",
     val engineStatus: String = "Neural Voice Pipeline Ready",
-    val architecture: String = "Clean Architecture + MVVM"
+    val architecture: String = "Clean Architecture + MVVM",
+    val backendUrl: String = "http://127.0.0.1:3000",
+    val backendKey: String = "",
+    val backendStatus: String = "Not checked",
+    val memories: List<SemanticMemory> = emptyList(),
+    val memoryDraft: String = "",
+    val editingMemoryId: String? = null
 )

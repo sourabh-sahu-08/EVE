@@ -25,8 +25,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -157,7 +155,7 @@ fun PrivacyPermissionsScreen(
 
             Spacer(modifier = Modifier.height(4.dp))
 
-            // Section 2: Cloud Telemetry & Sync Policies
+            // Section 2: Actual data handling
             Text(
                 text = "DATA HANDLING POLICIES",
                 color = TextTertiary,
@@ -169,85 +167,16 @@ fun PrivacyPermissionsScreen(
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = EveIcons.CloudDone,
-                            contentDescription = null,
-                            tint = if (uiState.isCloudSyncEnabled) ElectricCyan else TextTertiary,
-                            modifier = Modifier.size(22.dp)
-                        )
-
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Cloud Session Sync",
-                                color = TextPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = "Synchronize conversation transcripts with encrypted backend",
-                                color = TextSecondary,
-                                fontSize = 12.sp
-                            )
-                        }
-
-                        Switch(
-                            checked = uiState.isCloudSyncEnabled,
-                            onCheckedChange = { viewModel.setCloudSyncEnabled(it) },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = SpaceBlack,
-                                checkedTrackColor = ElectricCyan,
-                                uncheckedThumbColor = TextTertiary,
-                                uncheckedTrackColor = GlassSurface
-                            )
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = EveIcons.Security,
-                            contentDescription = null,
-                            tint = if (uiState.isAnonymousTelemetryEnabled) ElectricCyan else TextTertiary,
-                            modifier = Modifier.size(22.dp)
-                        )
-
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Anonymous Diagnostic Telemetry",
-                                color = TextPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = "Transmit anonymized latency metrics to optimize synthesis",
-                                color = TextSecondary,
-                                fontSize = 12.sp
-                            )
-                        }
-
-                        Switch(
-                            checked = uiState.isAnonymousTelemetryEnabled,
-                            onCheckedChange = { viewModel.setAnonymousTelemetryEnabled(it) },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = SpaceBlack,
-                                checkedTrackColor = ElectricCyan,
-                                uncheckedThumbColor = TextTertiary,
-                                uncheckedTrackColor = GlassSurface
-                            )
-                        )
-                    }
+                    PrivacyBulletRow(
+                        title = "Conversation context sent to AI",
+                        detail = "Each chat request sends your message and up to 10 recent saved exchanges to the backend and selected provider."
+                    )
+                    PrivacyBulletRow(
+                        title = "On-device conversation history",
+                        detail = "Saved exchanges and notes stay in app-private storage. Android backup is disabled. Cloud sync and diagnostic telemetry are not implemented."
+                    )
                 }
             }
 

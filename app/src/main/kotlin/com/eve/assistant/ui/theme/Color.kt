@@ -35,6 +35,12 @@ val StateSpeaking = Color(0xFF38BDF8)
 val StateError = Color(0xFFFF3366)
 val StateSuccess = Color(0xFF10B981)
 
+// Calling & Status Accents
+val NeonAmber = Color(0xFFF59E0B)
+val EmeraldLight = Color(0xFF10B981)
+val NeonRed = Color(0xFFFF3366)
+val SpaceBlackLight = Color(0xFF0F172A)
+
 // Glassmorphism & Borders
 val GlassSurface = Color(0x14FFFFFF)
 val GlassSurfacePressed = Color(0x24FFFFFF)

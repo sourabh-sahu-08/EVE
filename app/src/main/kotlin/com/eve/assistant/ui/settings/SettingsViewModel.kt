@@ -10,6 +10,12 @@ import androidx.lifecycle.viewModelScope
 import com.eve.assistant.audio.TextToSpeechEngine
 import com.eve.assistant.audio.TextToSpeechManager
 import com.eve.assistant.audio.TtsEvent
+import com.eve.assistant.data.local.SharedPreferencesConversationMemoryStore
+import com.eve.assistant.data.api.BackendConnectionSettings
+import com.eve.assistant.data.local.SharedPreferencesSemanticMemoryStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import com.eve.assistant.tools.SharedPreferencesNotesStore
 import com.eve.assistant.wakeword.WakeWordEvent
 import com.eve.assistant.wakeword.WakeWordManager
 import com.eve.assistant.wakeword.WakeWordSettings
@@ -37,6 +43,7 @@ class SettingsViewModel(
 
     private var ttsJob: Job? = null
     private var appContext: Context? = null
+    private var semanticMemory: SharedPreferencesSemanticMemoryStore? = null
 
     init {
         ttsManager?.let { bindTtsManager(it) }
@@ -87,12 +94,57 @@ class SettingsViewModel(
         }
         refreshPermissions(ctx)
         val settings = WakeWordSettings(ctx)
+        val backend = BackendConnectionSettings(ctx)
+        semanticMemory = SharedPreferencesSemanticMemoryStore(ctx)
         _uiState.update {
             it.copy(
                 isWakeWordEnabled = settings.isAlwaysOnEnabled,
-                wakeWordState = WakeWordManager.state.value
+                wakeWordState = WakeWordManager.state.value,
+                backendUrl = backend.baseUrl,
+                backendKey = backend.apiKey,
+                memories = semanticMemory?.all().orEmpty()
             )
         }
+    }
+
+    fun setMemoryDraft(value: String) { _uiState.update { it.copy(memoryDraft = value) } }
+    fun editMemory(id: String) { semanticMemory?.all()?.firstOrNull { it.id == id }?.let { m -> _uiState.update { it.copy(memoryDraft = m.text, editingMemoryId = id) } } }
+    fun saveMemory() {
+        val text = _uiState.value.memoryDraft.trim(); if (text.isBlank()) return
+        val store = semanticMemory ?: return
+        val id = _uiState.value.editingMemoryId
+        if (id == null) store.save(text) else store.edit(id, text)
+        _uiState.update { it.copy(memoryDraft = "", editingMemoryId = null, memories = store.all()) }
+    }
+    fun deleteMemory(id: String) { semanticMemory?.let { it.delete(id); _uiState.update { s -> s.copy(memories = it.all(), editingMemoryId = null, memoryDraft = "") } } }
+    fun clearMemories() { semanticMemory?.let { it.clear(); _uiState.update { s -> s.copy(memories = emptyList(), editingMemoryId = null, memoryDraft = "") } } }
+    fun exportedMemories(): String = semanticMemory?.exportText().orEmpty()
+
+    fun updateBackendUrl(value: String) { _uiState.update { it.copy(backendUrl = value) } }
+    fun updateBackendKey(value: String) { _uiState.update { it.copy(backendKey = value) } }
+    fun checkBackend() {
+        val ctx = appContext ?: return
+        val url = _uiState.value.backendUrl.trim().trimEnd('/')
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            _uiState.update { it.copy(backendStatus = "Enter a valid HTTP(S) URL") }; return
+        }
+        val debugBuild = (ctx.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (url.startsWith("http://") && (!isAllowedDevelopmentHttp(url) || (!debugBuild && !url.contains("127.0.0.1") && !url.contains("localhost")))) {
+            _uiState.update { it.copy(backendStatus = "HTTP is limited to loopback or private LAN addresses") }; return
+        }
+        val settings = BackendConnectionSettings(ctx).apply { baseUrl = url; apiKey = _uiState.value.backendKey }
+        _uiState.update { it.copy(backendStatus = "Checking…") }
+        viewModelScope.launch {
+            val status = withContext(Dispatchers.IO) { settings.checkConnection() }
+            _uiState.update { it.copy(backendStatus = status) }
+        }
+    }
+
+    private fun isAllowedDevelopmentHttp(url: String): Boolean {
+        val host = runCatching { java.net.URI(url).host }.getOrNull() ?: return false
+        return host == "localhost" || host == "127.0.0.1" || host == "10.0.2.2" ||
+            host.startsWith("10.") || host.startsWith("192.168.") ||
+            host.matches(Regex("172\\.(1[6-9]|2[0-9]|3[01])\\..*"))
     }
 
     fun refreshPermissions(context: Context) {
@@ -200,14 +252,6 @@ class SettingsViewModel(
         _uiState.update { it.copy(isNoiseSuppressionEnabled = enabled) }
     }
 
-    fun setCloudSyncEnabled(enabled: Boolean) {
-        _uiState.update { it.copy(isCloudSyncEnabled = enabled) }
-    }
-
-    fun setAnonymousTelemetryEnabled(enabled: Boolean) {
-        _uiState.update { it.copy(isAnonymousTelemetryEnabled = enabled) }
-    }
-
     fun setMicPermissionGranted(granted: Boolean) {
         _uiState.update { it.copy(isMicPermissionGranted = granted) }
     }
@@ -222,7 +266,11 @@ class SettingsViewModel(
     }
 
     fun resetToDefaults() {
-        appContext?.let { WakeWordManager.stopListening(it) }
+        appContext?.let { ctx ->
+            WakeWordManager.stopListening(ctx)
+            SharedPreferencesConversationMemoryStore(ctx).clearAll()
+            SharedPreferencesNotesStore(ctx).clear()
+        }
         _uiState.value = SettingsUiState()
         ttsManager?.setSpeechRate(1.0f)
         ttsManager?.setPitch(1.0f)

@@ -9,10 +9,15 @@ import com.eve.assistant.audio.SpeechRecognitionManager
 import com.eve.assistant.audio.TextToSpeechEngine
 import com.eve.assistant.audio.TextToSpeechManager
 import com.eve.assistant.audio.TtsEvent
+import com.eve.assistant.data.local.ConversationMemoryStore
+import com.eve.assistant.data.local.InMemoryConversationMemoryStore
+import com.eve.assistant.data.local.SharedPreferencesConversationMemoryStore
+import com.eve.assistant.data.local.SharedPreferencesSemanticMemoryStore
 import com.eve.assistant.data.model.AssistantResult
-import com.eve.assistant.data.model.ChatMessage
 import com.eve.assistant.data.repository.AssistantRepository
 import com.eve.assistant.data.repository.DefaultAssistantRepository
+import com.eve.assistant.tools.ToolExecutor
+import com.eve.assistant.ui.history.HistorySession
 import com.eve.assistant.wakeword.VoiceSessionManager
 import com.eve.assistant.wakeword.WakeWordManager
 import com.eve.assistant.wakeword.WakeWordState
@@ -27,15 +32,18 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 /**
- * ViewModel orchestrating real voice interaction (STT and TTS) and multi-provider AI routing for EVE.
- * Phase 4: integrates VoiceSessionManager for wake-word -> speech -> TTS -> wake-word cycle.
+ * ViewModel orchestrating real voice interaction (STT and TTS), Phase 5 on-device tools,
+ * Phase 3 multi-provider AI routing, Phase 4 wake-word integration, and Phase 6 conversation memory.
  */
 class HomeViewModel(
     private var speechManager: SpeechEngine? = null,
     private var ttsManager: TextToSpeechEngine? = null,
-    private var assistantRepository: AssistantRepository = DefaultAssistantRepository()
+    private var assistantRepository: AssistantRepository = DefaultAssistantRepository(),
+    private var toolExecutor: ToolExecutor? = null,
+    private var memoryStore: ConversationMemoryStore = InMemoryConversationMemoryStore()
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -50,10 +58,10 @@ class HomeViewModel(
     private var ttsJob: Job? = null
     private var aiJob: Job? = null
     private var micHandoffJob: Job? = null
-    private val conversationHistory = mutableListOf<ChatMessage>()
 
     private var appContext: Context? = null
     private var voiceSessionManager: VoiceSessionManager? = null
+    private var semanticMemoryStore: SharedPreferencesSemanticMemoryStore? = null
 
     init {
         speechManager?.let { bindSpeechManager(it) }
@@ -66,6 +74,8 @@ class HomeViewModel(
     fun attachContext(context: Context) {
         val ctx = context.applicationContext
         appContext = ctx
+        assistantRepository.attachContext(ctx)
+        semanticMemoryStore = SharedPreferencesSemanticMemoryStore(ctx)
         if (speechManager == null) {
             val sm = SpeechRecognitionManager(ctx)
             speechManager = sm
@@ -82,6 +92,12 @@ class HomeViewModel(
                 context = ctx,
                 onWakeWordDetected = { startVoiceInteraction() }
             ).also { it.start() }
+        }
+        if (toolExecutor == null) {
+            toolExecutor = ToolExecutor.createAndroidDefault(ctx)
+        }
+        if (memoryStore is InMemoryConversationMemoryStore) {
+            memoryStore = SharedPreferencesConversationMemoryStore(ctx)
         }
     }
 
@@ -211,15 +227,49 @@ class HomeViewModel(
                 )
             }
 
-            when (val result = assistantRepository.interact(query, conversationHistory.toList())) {
+            // Phase 5: Route device info, device action, and local notes commands locally first
+            val toolResult = toolExecutor?.tryHandle(query)
+            if (toolResult != null) {
+                val statusLabel = if (toolResult.requiresConfirmation) {
+                    "Awaiting confirmation..."
+                } else {
+                    "Local Tool: ${toolResult.toolId}"
+                }
+
+                if (!toolResult.requiresConfirmation) {
+                    recordExchange(query, toolResult.spokenResponse)
+                }
+
+                _uiState.update {
+                    it.copy(
+                        lastUserQuery = query,
+                        lastInteractionTime = formatCurrentTime(),
+                        lastEveResponse = toolResult.spokenResponse,
+                        activeProvider = "device-tool",
+                        activeModel = toolResult.toolId,
+                        providerLatencyMs = 0,
+                        fallbackCount = 0,
+                        statusMessage = statusLabel,
+                        errorMessage = null
+                    )
+                }
+                ttsManager?.speak(toolResult.spokenResponse)
+                return@launch
+            }
+
+            // Read context from the store for every request so edits/deletes/clear actions
+            // immediately affect what is sent to the configured provider.
+            val approvedFacts = semanticMemoryStore?.relevant(query).orEmpty()
+            val factContext = if (approvedFacts.isEmpty()) emptyList() else listOf(
+                com.eve.assistant.data.model.ChatMessage(
+                    role = "system",
+                    content = "User-approved persistent facts, use only when relevant: " + approvedFacts.joinToString("; ") { it.text }
+                )
+            )
+            when (val result = assistantRepository.interact(query, factContext + memoryStore.toPromptHistory(maxPairs = 10))) {
                 is AssistantResult.Success -> {
                     val resp = result.response
-                    conversationHistory.add(ChatMessage(role = "user", content = query))
-                    conversationHistory.add(ChatMessage(role = "assistant", content = resp.text))
-                    if (conversationHistory.size > 20) {
-                        conversationHistory.removeAt(0)
-                        conversationHistory.removeAt(0)
-                    }
+                    recordExchange(query, resp.text)
 
                     val providerTag = if (resp.fallbackCount > 0) {
                         "Fallback: ${resp.provider.uppercase()} (${resp.model})"
@@ -500,6 +550,19 @@ class HomeViewModel(
         ttsManager?.shutdown()
         speechManager = null
         ttsManager = null
+    }
+
+    private fun recordExchange(userQuery: String, eveResponse: String) {
+        memoryStore.appendSession(
+            HistorySession(
+                id = UUID.randomUUID().toString(),
+                userQuery = userQuery,
+                eveResponse = eveResponse,
+                timestamp = formatCurrentTime(),
+                isFavorite = false,
+                createdAtEpochMs = System.currentTimeMillis()
+            )
+        )
     }
 
     private fun resolveGreeting(): String {

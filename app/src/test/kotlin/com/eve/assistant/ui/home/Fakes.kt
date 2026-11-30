@@ -9,7 +9,12 @@ import com.eve.assistant.data.model.AssistantResult
 import com.eve.assistant.data.model.ChatMessage
 import com.eve.assistant.data.model.FallbackStep
 import com.eve.assistant.data.model.InteractResponse
+import com.eve.assistant.data.model.ProviderUsageStats
 import com.eve.assistant.data.model.TokenUsage
+import com.eve.assistant.data.model.UsageDashboardData
+import com.eve.assistant.data.model.UsageResult
+import com.eve.assistant.data.model.UsageSummary
+import com.eve.assistant.data.model.UsageTotals
 import com.eve.assistant.data.repository.AssistantRepository
 import com.eve.assistant.ui.settings.VoicePersonality
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -139,7 +144,25 @@ class FakeAssistantRepository(
 
     private var url: String = "http://127.0.0.1:3000"
     var lastQuery: String? = null
+    var lastHistory: List<ChatMessage> = emptyList()
     var queryCount = 0
+
+    var simulatedUsageResult: UsageResult = UsageResult.Success(
+        UsageDashboardData(
+            summary = UsageSummary(
+                status = "operational",
+                zeroCostModeEnabled = true,
+                costTrackingAvailable = false,
+                totals = UsageTotals(totalRequests = 4, totalSuccesses = 4, totalErrors = 0, totalTokens = 320),
+                recentRecordsCount = 4,
+                lastUpdated = "2026-11-29T12:00:00Z"
+            ),
+            providers = listOf(
+                ProviderUsageStats("groq", 3, 3, 0, 90, 150, 240, 290, 0),
+                ProviderUsageStats("ollama", 1, 1, 0, 30, 50, 80, 1800, 0)
+            )
+        )
+    )
 
     override fun setServerUrl(url: String) {
         this.url = url
@@ -152,7 +175,12 @@ class FakeAssistantRepository(
         history: List<ChatMessage>
     ): AssistantResult {
         lastQuery = message
+        lastHistory = history
         queryCount++
         return simulatedResult
+    }
+
+    override suspend fun fetchUsageDashboard(): UsageResult {
+        return simulatedUsageResult
     }
 }

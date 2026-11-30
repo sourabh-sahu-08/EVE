@@ -8,10 +8,12 @@ import androidx.navigation3.ui.NavDisplay
 import com.eve.assistant.ui.history.HistoryScreen
 import com.eve.assistant.ui.home.HomeScreen
 import com.eve.assistant.ui.home.HomeViewModel
+import com.eve.assistant.ui.calling.CallManagementScreen
 import com.eve.assistant.ui.settings.PrivacyPermissionsScreen
 import com.eve.assistant.ui.settings.SettingsScreen
 import com.eve.assistant.ui.settings.SettingsViewModel
 import com.eve.assistant.ui.settings.VoiceSettingsScreen
+import com.eve.assistant.ui.usage.UsageScreen
 
 /**
  * Root navigation graph managing transitions across all EVE application screens.
@@ -43,6 +45,8 @@ fun MainNavigation() {
                     onNavigateBack = { backStack.removeLastOrNull() },
                     onNavigateToVoiceSettings = { backStack.add(VoiceSettingsKey) },
                     onNavigateToPrivacy = { backStack.add(PrivacyPermissionsKey) },
+                    onNavigateToUsage = { backStack.add(UsageKey) },
+                    onNavigateToCallManagement = { backStack.add(CallManagementKey) },
                     viewModel = settingsViewModel
                 )
             }
@@ -56,6 +60,16 @@ fun MainNavigation() {
                 PrivacyPermissionsScreen(
                     onNavigateBack = { backStack.removeLastOrNull() },
                     viewModel = settingsViewModel
+                )
+            }
+            entry<UsageKey> {
+                UsageScreen(
+                    onNavigateBack = { backStack.removeLastOrNull() }
+                )
+            }
+            entry<CallManagementKey> {
+                CallManagementScreen(
+                    onNavigateBack = { backStack.removeLastOrNull() }
                 )
             }
         }
