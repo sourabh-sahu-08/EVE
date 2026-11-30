@@ -9,6 +9,7 @@ import android.app.PendingIntent
 import androidx.core.app.NotificationCompat
 import com.eve.assistant.MainActivity
 import com.eve.assistant.R
+import com.eve.assistant.tools.AndroidReminderScheduler
 import android.util.Log
 
 private const val TAG = "BootReceiver"
@@ -27,6 +28,7 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
         Log.d(TAG, "Boot completed received")
+        AndroidReminderScheduler(context).restoreAfterReboot()
 
         val settings = WakeWordSettings(context)
         if (!settings.isAlwaysOnEnabled) return

@@ -138,7 +138,10 @@ class WakeWordService : Service() {
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
             setReferenceCounted(false)
-            acquire(60 * 60 * 1000L)
+            // This service is explicitly user-enabled and owns a continuous listener.
+            // A one-hour timeout silently stopped protecting locked-screen inference
+            // while leaving the foreground service and notification active.
+            acquire()
         }
     }
 
