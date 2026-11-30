@@ -1,5 +1,6 @@
 import { JsonPersistenceRepository, PersistedUsageData, ProviderStats, UsageRecord } from '../repository/JsonPersistenceRepository';
 import { AIResponse, TokenUsage } from '../types/provider';
+import { env } from '../config/env';
 
 export class UsageTrackingService {
   private repository: JsonPersistenceRepository;
@@ -88,8 +89,8 @@ export class UsageTrackingService {
   getSummary(): any {
     return {
       status: 'operational',
-      zeroCostGuaranteed: true,
-      totalCostUsd: 0.0,
+      zeroCostModeEnabled: env.ZERO_COST_MODE,
+      costTrackingAvailable: false,
       totals: this.data.totals,
       recentRecordsCount: this.data.records.length,
       lastUpdated: this.data.lastUpdated

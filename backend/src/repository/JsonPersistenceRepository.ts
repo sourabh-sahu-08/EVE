@@ -46,8 +46,8 @@ export class JsonPersistenceRepository {
   private readonly usageFilePath: string;
   private readonly quotaFilePath: string;
 
-  constructor() {
-    this.dataDir = path.resolve(process.cwd(), env.DATA_DIR);
+  constructor(dataDirOverride?: string) {
+    this.dataDir = path.resolve(dataDirOverride ?? path.resolve(process.cwd(), env.DATA_DIR));
     this.usageFilePath = path.join(this.dataDir, 'usage.json');
     this.quotaFilePath = path.join(this.dataDir, 'quotas.json');
     this.ensureDirectory();

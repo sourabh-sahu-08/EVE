@@ -20,13 +20,25 @@ export function createChatRoutes(orchestrator: AIOrchestrator): Router {
         });
       }
 
+      if (message.length > 8000 || (history !== undefined && !Array.isArray(history)) ||
+          (Array.isArray(history) && history.length > 30)) {
+        return res.status(400).json({ success: false, error: 'Message or conversation history exceeds supported limits.' });
+      }
+
       const messages: ChatMessage[] = [];
       if (Array.isArray(history)) {
         for (const item of history) {
-          if (item && item.role && item.content) {
-            messages.push({ role: item.role, content: item.content });
+          if (!item || !['user', 'assistant', 'system'].includes(item.role) || typeof item.content !== 'string' || item.content.length > 8000) {
+            return res.status(400).json({ success: false, error: 'Invalid conversation history item.' });
           }
+          messages.push({ role: item.role, content: item.content });
         }
+      }
+
+      const parsedTokens = maxTokens === undefined ? 1024 : Number(maxTokens);
+      const parsedTemperature = temperature === undefined ? 0.7 : Number(temperature);
+      if (!Number.isInteger(parsedTokens) || parsedTokens < 1 || parsedTokens > 4096 || !Number.isFinite(parsedTemperature) || parsedTemperature < 0 || parsedTemperature > 2) {
+        return res.status(400).json({ success: false, error: 'Invalid maxTokens or temperature.' });
       }
 
       messages.push({ role: 'user', content: message.trim() });
@@ -34,8 +46,8 @@ export function createChatRoutes(orchestrator: AIOrchestrator): Router {
       const aiRequest: AIRequest = {
         messages,
         model,
-        maxTokens: maxTokens ? parseInt(maxTokens, 10) : 1024,
-        temperature: temperature !== undefined ? parseFloat(temperature) : 0.7
+        maxTokens: parsedTokens,
+        temperature: parsedTemperature
       };
 
       const response = await orchestrator.processInteraction(aiRequest);

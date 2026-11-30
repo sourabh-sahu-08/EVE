@@ -19,7 +19,7 @@ export interface EnvConfig {
 
 export const env: EnvConfig = {
   PORT: parseInt(process.env.PORT || '3000', 10),
-  HOST: process.env.HOST || '0.0.0.0',
+  HOST: process.env.HOST || '127.0.0.1',
   NODE_ENV: process.env.NODE_ENV || 'development',
   ZERO_COST_MODE: process.env.ZERO_COST_MODE !== 'false', // Default true: strictly enforce zero-cost
   GROQ_API_KEY: process.env.GROQ_API_KEY?.trim() || undefined,
@@ -29,6 +29,7 @@ export const env: EnvConfig = {
   EVE_API_KEY: process.env.EVE_API_KEY?.trim() || undefined,
   DATA_DIR: process.env.DATA_DIR || './data'
 };
+
 
 /**
  * Mask an API key so it is never exposed in logs or terminal outputs.
