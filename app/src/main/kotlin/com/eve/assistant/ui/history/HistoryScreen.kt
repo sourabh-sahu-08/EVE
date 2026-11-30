@@ -1,5 +1,6 @@
 package com.eve.assistant.ui.history
 
+import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,18 +20,26 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -58,7 +67,18 @@ fun HistoryScreen(
     modifier: Modifier = Modifier,
     viewModel: HistoryViewModel = viewModel()
 ) {
+    val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    var editingSession by remember { mutableStateOf<HistorySession?>(null) }
+    var pendingDeleteSession by remember { mutableStateOf<HistorySession?>(null) }
+    var showClearAllConfirmation by remember { mutableStateOf(false) }
+    var draftQuery by remember { mutableStateOf("") }
+    var draftResponse by remember { mutableStateOf("") }
+
+    DisposableEffect(context) {
+        viewModel.attachContext(context)
+        onDispose { }
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -85,7 +105,17 @@ fun HistoryScreen(
                 },
                 actions = {
                     if (uiState.sessions.isNotEmpty()) {
-                        IconButton(onClick = { viewModel.clearHistory() }) {
+                        TextButton(onClick = {
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, "EVE conversation history")
+                                putExtra(Intent.EXTRA_TEXT, viewModel.exportAsText())
+                            }
+                            context.startActivity(Intent.createChooser(send, "Export EVE history"))
+                        }) {
+                            Text("Export", color = ElectricCyan, fontSize = 12.sp)
+                        }
+                        IconButton(onClick = { showClearAllConfirmation = true }) {
                             Icon(
                                 imageVector = EveIcons.DeleteSweep,
                                 contentDescription = "Clear History",
@@ -232,7 +262,13 @@ fun HistoryScreen(
                     items(uiState.filteredSessions, key = { it.id }) { session ->
                         HistoryCard(
                             session = session,
-                            onFavoriteClick = { viewModel.toggleFavorite(session.id) }
+                            onFavoriteClick = { viewModel.toggleFavorite(session.id) },
+                            onEditClick = {
+                                draftQuery = session.userQuery
+                                draftResponse = session.eveResponse
+                                editingSession = session
+                            },
+                            onDeleteClick = { pendingDeleteSession = session }
                         )
                     }
                     item {
@@ -242,12 +278,64 @@ fun HistoryScreen(
             }
         }
     }
+
+    editingSession?.let { session ->
+        AlertDialog(
+            onDismissRequest = { editingSession = null },
+            title = { Text("Edit conversation") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(value = draftQuery, onValueChange = { draftQuery = it }, label = { Text("You said") })
+                    OutlinedTextField(value = draftResponse, onValueChange = { draftResponse = it }, label = { Text("EVE replied") })
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.updateSession(session.copy(userQuery = draftQuery.trim(), eveResponse = draftResponse.trim()))
+                    editingSession = null
+                }, enabled = draftQuery.isNotBlank() && draftResponse.isNotBlank()) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { editingSession = null }) { Text("Cancel") } }
+        )
+    }
+
+    pendingDeleteSession?.let { session ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteSession = null },
+            title = { Text("Delete conversation?") },
+            text = { Text("This removes this exchange from EVE's local history and future context.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.deleteSession(session.id)
+                    pendingDeleteSession = null
+                }) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { pendingDeleteSession = null }) { Text("Cancel") } }
+        )
+    }
+
+    if (showClearAllConfirmation) {
+        AlertDialog(
+            onDismissRequest = { showClearAllConfirmation = false },
+            title = { Text("Clear all history?") },
+            text = { Text("This permanently removes all saved conversations from this device.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.clearHistory()
+                    showClearAllConfirmation = false
+                }) { Text("Clear all") }
+            },
+            dismissButton = { TextButton(onClick = { showClearAllConfirmation = false }) { Text("Cancel") } }
+        )
+    }
 }
 
 @Composable
 private fun HistoryCard(
     session: HistorySession,
-    onFavoriteClick: () -> Unit
+    onFavoriteClick: () -> Unit,
+    onEditClick: () -> Unit,
+    onDeleteClick: () -> Unit
 ) {
     GlassCard(
         modifier = Modifier.fillMaxWidth(),
@@ -296,6 +384,11 @@ private fun HistoryCard(
                 fontSize = 13.sp,
                 lineHeight = 18.sp
             )
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = onEditClick) { Text("Edit") }
+                TextButton(onClick = onDeleteClick) { Text("Delete") }
+            }
         }
     }
 }

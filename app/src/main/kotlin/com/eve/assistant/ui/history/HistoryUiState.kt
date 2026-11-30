@@ -17,7 +17,9 @@ data class HistorySession(
     val userQuery: String,
     val eveResponse: String,
     val timestamp: String,
-    val isFavorite: Boolean = false
+    val isFavorite: Boolean = false,
+    /** Epoch time for date filtering; zero means a legacy session with time-only data. */
+    val createdAtEpochMs: Long = 0L
 )
 
 /**
