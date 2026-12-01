@@ -41,6 +41,7 @@ class TextToSpeechManager(private val context: Context) : TextToSpeech.OnInitLis
     private var currentRate: Float = 1.0f
     private var currentPitch: Float = 1.0f
     private var selectedPersonality: VoicePersonality = VoicePersonality.NOVA
+    private var preferredLanguageTag: String? = null
 
     init {
         initialize()
@@ -124,6 +125,22 @@ class TextToSpeechManager(private val context: Context) : TextToSpeech.OnInitLis
         configureVoiceForPersonality(personality)
     }
 
+    override fun setLanguage(languageTag: String?) {
+        preferredLanguageTag = languageTag
+        tts?.let { engine ->
+            val targetLocale = if (!languageTag.isNullOrBlank()) {
+                Locale.forLanguageTag(languageTag)
+            } else {
+                Locale.getDefault()
+            }
+            val result = runCatching { engine.setLanguage(targetLocale) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+            if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engine.language = Locale.getDefault()
+            }
+            configureVoiceForPersonality(selectedPersonality)
+        }
+    }
+
     override fun speakTestUtterance() {
         speak("I am EVE, your personal artificial intelligence assistant. Speech synthesis is operational.")
     }
@@ -132,18 +149,33 @@ class TextToSpeechManager(private val context: Context) : TextToSpeech.OnInitLis
         val engine = tts ?: return
         try {
             val availableVoices = engine.voices ?: return
-            val currentLocale = Locale.getDefault()
+            val targetLocale = if (!preferredLanguageTag.isNullOrBlank()) {
+                Locale.forLanguageTag(preferredLanguageTag!!)
+            } else {
+                Locale.getDefault()
+            }
 
-            // Filter voices matching current language
+            // Filter voices matching requested or default language
             val localeVoices = availableVoices.filter {
-                it.locale.language.equals(currentLocale.language, ignoreCase = true)
+                it.locale.language.equals(targetLocale.language, ignoreCase = true)
+            }.ifEmpty {
+                availableVoices.filter {
+                    it.locale.language.equals(Locale.getDefault().language, ignoreCase = true)
+                }
             }
 
             if (localeVoices.isNotEmpty()) {
                 val voice: Voice? = when (personality) {
                     VoicePersonality.NOVA -> {
-                        // High quality crisp voice
-                        localeVoices.find { it.name.contains("en-us-x-sfg", ignoreCase = true) || !it.isNetworkConnectionRequired }
+                        // Natural feminine voice preference first
+                        localeVoices.find {
+                            it.name.contains("female", ignoreCase = true) ||
+                                it.name.contains("en-us-x-sfg", ignoreCase = true) ||
+                                it.name.contains("en-in-x-enc", ignoreCase = true) ||
+                                it.name.contains("hi-in-x-hid", ignoreCase = true) ||
+                                it.name.contains("sfg", ignoreCase = true)
+                        }
+                            ?: localeVoices.find { !it.isNetworkConnectionRequired && it.quality >= Voice.QUALITY_NORMAL }
                             ?: localeVoices.firstOrNull()
                     }
                     VoicePersonality.ECHO -> {
@@ -157,7 +189,7 @@ class TextToSpeechManager(private val context: Context) : TextToSpeech.OnInitLis
                             ?: localeVoices.firstOrNull()
                     }
                     VoicePersonality.AURA -> {
-                        // Calming melodic voice
+                        // Calming feminine voice
                         localeVoices.find { it.name.contains("female", ignoreCase = true) || it.name.contains("x-sfg", ignoreCase = true) }
                             ?: localeVoices.firstOrNull()
                     }
