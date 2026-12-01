@@ -81,12 +81,16 @@ fun SettingsScreen(
     onNavigateToPrivacy: () -> Unit,
     onNavigateToUsage: () -> Unit = {},
     onNavigateToCallManagement: () -> Unit = {},
+    onNavigateToDeviceControl: () -> Unit = {},
+    onNavigateToContacts: () -> Unit = {},
+    onNavigateToSmsAssistance: () -> Unit = {},
+    onNavigateToNotifications: () -> Unit = {},
+    onNavigateToMemoryManagement: () -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: SettingsViewModel
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    var confirmClearMemory by remember { mutableStateOf(false) }
 
     DisposableEffect(context) {
         viewModel.attachContext(context)
@@ -181,30 +185,13 @@ fun SettingsScreen(
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Text("PRIVATE SEMANTIC MEMORY", color = TextTertiary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
-            GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Only facts you explicitly add here are saved. Matching facts may be included with relevant AI requests.", color = TextSecondary, fontSize = 11.sp)
-                    OutlinedTextField(value = uiState.memoryDraft, onValueChange = viewModel::setMemoryDraft,
-                        modifier = Modifier.fillMaxWidth(), label = { Text(if (uiState.editingMemoryId == null) "Add an approved memory" else "Edit memory") })
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = viewModel::saveMemory, enabled = uiState.memoryDraft.isNotBlank()) { Text(if (uiState.editingMemoryId == null) "Save memory" else "Save edit") }
-                        OutlinedButton(onClick = { val text = viewModel.exportedMemories(); if (text.isNotBlank()) { val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager; cm.setPrimaryClip(android.content.ClipData.newPlainText("EVE memories", text)) } }) { Text("Export") }
-                        OutlinedButton(onClick = { confirmClearMemory = true }, enabled = uiState.memories.isNotEmpty()) { Text("Clear all") }
-                    }
-                    uiState.memories.forEach { memory ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(memory.text, color = TextPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                            Text("Edit", color = ElectricCyan, modifier = Modifier.padding(6.dp).clip(RoundedCornerShape(4.dp)).clickable { viewModel.editMemory(memory.id) })
-                            Text("Delete", color = StateError, modifier = Modifier.padding(6.dp).clickable { viewModel.deleteMemory(memory.id) })
-                        }
-                    }
-                }
-            }
-            if (confirmClearMemory) AlertDialog(onDismissRequest = { confirmClearMemory = false }, title = { Text("Clear all saved memories?") },
-                text = { Text("This permanently removes every approved memory from this device.") },
-                confirmButton = { Button(onClick = { viewModel.clearMemories(); confirmClearMemory = false }) { Text("Clear") } },
-                dismissButton = { OutlinedButton(onClick = { confirmClearMemory = false }) { Text("Cancel") } })
+            Text("PERSONAL MEMORY VAULT", color = TextTertiary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
+            NavigationLinkCard(
+                icon = EveIcons.Star,
+                title = "Personal Memory Vault",
+                subtitle = "${uiState.memories.size} encrypted local memories • Categories, search & export",
+                onClick = onNavigateToMemoryManagement
+            )
 
             Text("BACKEND CONNECTION", color = TextTertiary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
             GlassCard(modifier = Modifier.fillMaxWidth()) {
@@ -263,6 +250,34 @@ fun SettingsScreen(
                 title = "Call Management & Dialer",
                 subtitle = "Default phone dialer, contacts, recent calls, and voice calling",
                 onClick = onNavigateToCallManagement
+            )
+
+            NavigationLinkCard(
+                icon = EveIcons.Settings,
+                title = "Device Control & Hardware",
+                subtitle = "Flashlight, Media/Ring/Alarm volumes, storage & system panels",
+                onClick = onNavigateToDeviceControl
+            )
+
+            NavigationLinkCard(
+                icon = EveIcons.Contacts,
+                title = "Contacts Directory",
+                subtitle = "Search contacts, resolve duplicates, call or start SMS drafts",
+                onClick = onNavigateToContacts
+            )
+
+            NavigationLinkCard(
+                icon = EveIcons.RecordVoiceOver,
+                title = "SMS Assistance",
+                subtitle = "Resolve contact numbers, edit drafts, and open Messages safely",
+                onClick = onNavigateToSmsAssistance
+            )
+
+            NavigationLinkCard(
+                icon = EveIcons.Notifications,
+                title = "Notification Assistant",
+                subtitle = "Opt-in local notification reading, app filters & summaries",
+                onClick = onNavigateToNotifications
             )
 
             Spacer(modifier = Modifier.height(4.dp))
