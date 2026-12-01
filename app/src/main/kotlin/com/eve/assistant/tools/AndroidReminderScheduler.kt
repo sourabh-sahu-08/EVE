@@ -51,6 +51,10 @@ class AndroidReminderScheduler(context: Context) {
         val changed=item.copy(atMillis=atMillis); save(all().map { if(it.id==id) changed else it }); enqueue(changed); return true
     }
     fun rescheduleNext(atMillis: Long): Boolean = all().filter { it.atMillis > System.currentTimeMillis() }.minByOrNull { it.atMillis }?.let { reschedule(it.id, atMillis) } ?: false
+    fun clearAll() {
+        all().forEach { cancelAlarm(it.id) }
+        prefs.edit { clear() }
+    }
     fun restoreAfterReboot() { all().filter { it.atMillis>System.currentTimeMillis() }.forEach(::enqueue) }
     private fun save(list: List<ScheduledReminder>) { val a=JSONArray(); list.forEach { a.put(JSONObject().put("id",it.id).put("text",it.text).put("at",it.atMillis)) }; prefs.edit { putString("items",a.toString()) } }
     private fun pending(item: ScheduledReminder): PendingIntent = PendingIntent.getBroadcast(app, item.id.hashCode(), Intent(app, ReminderAlarmReceiver::class.java).setAction(ACTION).putExtra("id",item.id).putExtra("text",item.text), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
