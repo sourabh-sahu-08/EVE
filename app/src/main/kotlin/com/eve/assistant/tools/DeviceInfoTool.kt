@@ -5,13 +5,31 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Environment
+import android.os.PowerManager
+import android.os.StatFs
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-data class BatterySnapshot(val levelPercent: Int, val isCharging: Boolean)
+data class BatterySnapshot(
+    val levelPercent: Int,
+    val isCharging: Boolean,
+    val isPowerSaveMode: Boolean? = null
+)
+
+data class StorageSnapshot(
+    val availableBytes: Long,
+    val totalBytes: Long
+)
+
+data class WifiSnapshot(
+    val isEnabled: Boolean,
+    val isConnected: Boolean
+)
 
 enum class NetworkTransport { WIFI, CELLULAR, ETHERNET, OFFLINE, UNKNOWN }
 
@@ -24,6 +42,8 @@ interface DeviceInfoProvider {
     fun getDeviceModelLabel(): String
     fun getAndroidVersionLabel(): String
     fun getCurrentEpochMs(): Long
+    fun getStorageSnapshot(): StorageSnapshot? = null
+    fun getWifiSnapshot(): WifiSnapshot? = null
 }
 
 class AndroidDeviceInfoProvider(private val context: Context) : DeviceInfoProvider {
@@ -43,7 +63,9 @@ class AndroidDeviceInfoProvider(private val context: Context) : DeviceInfoProvid
         val status = batteryStatus.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
         val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
             status == BatteryManager.BATTERY_STATUS_FULL
-        return BatterySnapshot(percent, charging)
+        val pm = runCatching { appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager }.getOrNull()
+        val powerSave = runCatching { pm?.isPowerSaveMode }.getOrNull()
+        return BatterySnapshot(percent, charging, powerSave)
     }
 
     override fun getNetworkTransport(): NetworkTransport {
@@ -59,6 +81,26 @@ class AndroidDeviceInfoProvider(private val context: Context) : DeviceInfoProvid
         }
     }
 
+    override fun getStorageSnapshot(): StorageSnapshot? {
+        return runCatching {
+            val stat = StatFs(Environment.getDataDirectory().path)
+            StorageSnapshot(
+                availableBytes = stat.availableBytes,
+                totalBytes = stat.totalBytes
+            )
+        }.getOrNull()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun getWifiSnapshot(): WifiSnapshot? {
+        return runCatching {
+            val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return null
+            val enabled = wm.isWifiEnabled
+            val connected = getNetworkTransport() == NetworkTransport.WIFI
+            WifiSnapshot(isEnabled = enabled, isConnected = connected)
+        }.getOrNull()
+    }
+
     override fun getDeviceModelLabel(): String {
         val manufacturer = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
         val model = Build.MODEL
@@ -71,7 +113,7 @@ class AndroidDeviceInfoProvider(private val context: Context) : DeviceInfoProvid
 }
 
 /**
- * Read-only local telemetry tool: time/date, battery, connectivity, and device identity.
+ * Read-only local telemetry tool: time/date, battery, connectivity, storage, and device identity.
  */
 class DeviceInfoTool(private val provider: DeviceInfoProvider) {
 
@@ -90,10 +132,10 @@ class DeviceInfoTool(private val provider: DeviceInfoProvider) {
         val snapshot = provider.getBatterySnapshot()
         val msg = if (snapshot == null) {
             "I couldn't read the battery level right now."
-        } else if (snapshot.isCharging) {
-            "Your battery is at ${snapshot.levelPercent}% and currently charging."
         } else {
-            "Your battery is at ${snapshot.levelPercent}%."
+            val chargePart = if (snapshot.isCharging) "and currently charging" else "and not charging"
+            val saverPart = if (snapshot.isPowerSaveMode == true) ". Battery Saver is active" else ""
+            "Your battery is at ${snapshot.levelPercent}% $chargePart$saverPart."
         }
         return ToolResult(
             handled = true,
@@ -103,17 +145,42 @@ class DeviceInfoTool(private val provider: DeviceInfoProvider) {
     }
 
     fun getConnectivityStatus(): ToolResult {
+        val wifi = provider.getWifiSnapshot()
         val msg = when (provider.getNetworkTransport()) {
             NetworkTransport.WIFI -> "You are connected to the internet via Wi-Fi."
-            NetworkTransport.CELLULAR -> "You are connected to mobile cellular data."
+            NetworkTransport.CELLULAR -> {
+                if (wifi != null && !wifi.isEnabled) {
+                    "You are connected to mobile cellular data with Wi-Fi turned off."
+                } else {
+                    "You are connected to mobile cellular data."
+                }
+            }
             NetworkTransport.ETHERNET -> "You are connected via Ethernet."
-            NetworkTransport.OFFLINE -> "You appear to be offline with no active network connection."
+            NetworkTransport.OFFLINE -> {
+                if (wifi != null && wifi.isEnabled) {
+                    "Wi-Fi is enabled, but you appear offline with no active internet connection."
+                } else {
+                    "You appear to be offline with no active network connection."
+                }
+            }
             NetworkTransport.UNKNOWN -> "Network status is currently unavailable."
         }
         return ToolResult(
             handled = true,
             toolId = "device_connectivity",
             spokenResponse = msg
+        )
+    }
+
+    fun getStorageInfo(): ToolResult {
+        val storage = provider.getStorageSnapshot()
+            ?: return ToolResult(true, "device_storage", "I couldn't read internal storage statistics on this device.")
+        val availGb = formatGb(storage.availableBytes)
+        val totalGb = formatGb(storage.totalBytes)
+        return ToolResult(
+            handled = true,
+            toolId = "device_storage",
+            spokenResponse = "You have $availGb GB free out of $totalGb GB total internal storage."
         )
     }
 
@@ -124,5 +191,12 @@ class DeviceInfoTool(private val provider: DeviceInfoProvider) {
             toolId = "device_info",
             spokenResponse = msg
         )
+    }
+
+    companion object {
+        fun formatGb(bytes: Long): String {
+            val gb = bytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+            return "%.1f".format(Locale.US, gb)
+        }
     }
 }
