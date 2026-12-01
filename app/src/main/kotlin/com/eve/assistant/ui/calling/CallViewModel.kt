@@ -8,16 +8,27 @@ import com.eve.assistant.calling.CallManager
 import com.eve.assistant.calling.PlaceCallResult
 import com.eve.assistant.calling.model.ActiveCallState
 import com.eve.assistant.calling.model.CallLogEntry
+import com.eve.assistant.calling.model.CallType
 import com.eve.assistant.calling.model.ContactEntry
 import com.eve.assistant.calling.repository.AndroidCallLogRepository
 import com.eve.assistant.calling.repository.AndroidContactRepository
 import com.eve.assistant.calling.repository.CallLogRepository
 import com.eve.assistant.calling.repository.ContactRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class RecentsFilter(val label: String) {
+    ALL("All"),
+    MISSED("Missed"),
+    OUTGOING("Outgoing"),
+    INCOMING("Incoming")
+}
 
 data class CallManagementUiState(
     val isDefaultDialer: Boolean = false,
@@ -26,15 +37,17 @@ data class CallManagementUiState(
     val hasCallLogPermission: Boolean = false,
     val activeCallState: ActiveCallState = ActiveCallState(),
     val recentCalls: List<CallLogEntry> = emptyList(),
+    val selectedRecentsFilter: RecentsFilter = RecentsFilter.ALL,
     val contactsList: List<ContactEntry> = emptyList(),
     val searchQuery: String = "",
     val searchResults: List<ContactEntry> = emptyList(),
     val selectedTabIndex: Int = 0, // 0: Recents, 1: Keypad, 2: Contacts
     val dialInput: String = "",
-    val statusMessage: String? = null
+    val statusMessage: String? = null,
+    val isLoadingData: Boolean = false
 )
 
-class CallViewModel(
+class CallViewModel @JvmOverloads constructor(
     application: Application,
     private var callManager: CallManager = AndroidCallManager(application),
     private var contactRepository: ContactRepository = AndroidContactRepository(application),
@@ -43,6 +56,10 @@ class CallViewModel(
 
     private val _uiState = MutableStateFlow(CallManagementUiState())
     val uiState: StateFlow<CallManagementUiState> = _uiState.asStateFlow()
+
+    private var refreshJob: Job? = null
+    private var recentsRefreshJob: Job? = null
+    private var activeCallJob: Job? = null
 
     init {
         refreshState()
@@ -61,14 +78,16 @@ class CallViewModel(
         observeActiveCall()
     }
 
+    /**
+     * Queries permissions immediately and executes ContentResolver operations
+     * on [Dispatchers.IO] to prevent Main-thread ANRs.
+     * Cancels any in-flight refresh to prevent duplicate concurrent queries.
+     */
     fun refreshState() {
-        val isDefault = callManager.isDefaultDialer()
-        val hasCall = callManager.hasCallPermission()
-        val hasContacts = contactRepository.hasPermission()
-        val hasCallLog = callLogRepository.hasPermission()
-
-        val recents = if (hasCallLog) callLogRepository.getRecentCalls(limit = 40) else emptyList()
-        val contacts = if (hasContacts) contactRepository.getAllContacts(limit = 100) else emptyList()
+        val isDefault = runCatching { callManager.isDefaultDialer() }.getOrDefault(false)
+        val hasCall = runCatching { callManager.hasCallPermission() }.getOrDefault(false)
+        val hasContacts = runCatching { contactRepository.hasPermission() }.getOrDefault(false)
+        val hasCallLog = runCatching { callLogRepository.hasPermission() }.getOrDefault(false)
 
         _uiState.update {
             it.copy(
@@ -76,32 +95,76 @@ class CallViewModel(
                 hasCallPermission = hasCall,
                 hasContactsPermission = hasContacts,
                 hasCallLogPermission = hasCallLog,
-                recentCalls = recents,
-                contactsList = contacts,
-                searchResults = if (it.searchQuery.isNotBlank() && hasContacts) {
-                    contacts.filter { c -> c.displayName.contains(it.searchQuery, ignoreCase = true) }
-                } else contacts
+                isLoadingData = true
             )
+        }
+
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch(Dispatchers.IO) {
+            val recents = try {
+                if (hasCallLog) callLogRepository.getRecentCalls(limit = 40) else emptyList()
+            } catch (e: Exception) {
+                emptyList()
+            }
+
+            val contacts = try {
+                if (hasContacts) contactRepository.getAllContacts(limit = 100) else emptyList()
+            } catch (e: Exception) {
+                emptyList()
+            }
+
+            _uiState.update { current ->
+                val filtered = if (current.searchQuery.isNotBlank() && hasContacts) {
+                    contacts.filter { c ->
+                        c.displayName.contains(current.searchQuery, ignoreCase = true) ||
+                            c.numbers.any { n -> n.number.contains(current.searchQuery) }
+                    }
+                } else contacts
+
+                current.copy(
+                    recentCalls = recents,
+                    contactsList = contacts,
+                    searchResults = filtered,
+                    isLoadingData = false
+                )
+            }
         }
     }
 
     private fun observeActiveCall() {
-        viewModelScope.launch {
+        activeCallJob?.cancel()
+        activeCallJob = viewModelScope.launch {
+            var wasCallActive = false
             callManager.activeCallState.collect { activeState ->
                 _uiState.update { it.copy(activeCallState = activeState) }
-                // When call terminates or changes, refresh recent calls
-                if (!activeState.isCallActive) {
-                    val recents = if (callLogRepository.hasPermission()) {
-                        callLogRepository.getRecentCalls(limit = 40)
-                    } else emptyList()
-                    _uiState.update { it.copy(recentCalls = recents) }
+                // Reload recent calls only when transitioning out of an active call
+                if (wasCallActive && !activeState.isCallActive) {
+                    loadRecentCallsAsync()
                 }
+                wasCallActive = activeState.isCallActive
             }
+        }
+    }
+
+    private fun loadRecentCallsAsync() {
+        recentsRefreshJob?.cancel()
+        recentsRefreshJob = viewModelScope.launch(Dispatchers.IO) {
+            val hasCallLog = callLogRepository.hasPermission()
+            val recents = try {
+                if (hasCallLog) callLogRepository.getRecentCalls(limit = 40) else emptyList()
+            } catch (e: Exception) {
+                emptyList()
+            }
+            _uiState.update { it.copy(recentCalls = recents) }
         }
     }
 
     fun setTabIndex(index: Int) {
         _uiState.update { it.copy(selectedTabIndex = index) }
+    }
+
+    fun setRecentsFilter(filter: RecentsFilter) {
+        _uiState.update { it.copy(selectedRecentsFilter = filter) }
     }
 
     fun onDialDigit(digit: String) {
@@ -141,7 +204,9 @@ class CallViewModel(
     fun placeCall(phoneNumber: String, contactName: String? = null) {
         when (val res = callManager.placeCall(phoneNumber, contactName)) {
             is PlaceCallResult.Success -> {
-                _uiState.update { it.copy(statusMessage = "Calling ${contactName ?: phoneNumber}...") }
+                val label = contactName ?: phoneNumber
+                val msg = if (res.confirmedByTelecom) "Calling $label..." else "Call request sent for $label."
+                _uiState.update { it.copy(statusMessage = msg) }
             }
             is PlaceCallResult.EmergencyRedirect -> {
                 _uiState.update { it.copy(statusMessage = "Routing to platform emergency dialer.") }
@@ -156,13 +221,21 @@ class CallViewModel(
     }
 
     fun redial() {
-        val lastOutgoing = callLogRepository.getLastOutgoingCall()
-        val targetNum = lastOutgoing?.number ?: callManager.getLastOutgoingNumber()
-        if (targetNum.isNullOrBlank()) {
-            _uiState.update { it.copy(statusMessage = "No recent outgoing calls.") }
-            return
+        viewModelScope.launch(Dispatchers.IO) {
+            val lastOutgoing = try {
+                callLogRepository.getLastOutgoingCall()
+            } catch (e: Exception) {
+                null
+            }
+            val targetNum = lastOutgoing?.number ?: callManager.getLastOutgoingNumber()
+            if (targetNum.isNullOrBlank()) {
+                _uiState.update { it.copy(statusMessage = "No recent outgoing calls.") }
+                return@launch
+            }
+            withContext(Dispatchers.Main) {
+                placeCall(targetNum, lastOutgoing?.cachedName)
+            }
         }
-        placeCall(targetNum, lastOutgoing?.cachedName)
     }
 
     fun answerCall() {
@@ -189,5 +262,12 @@ class CallViewModel(
 
     fun clearStatusMessage() {
         _uiState.update { it.copy(statusMessage = null) }
+    }
+
+    override fun onCleared() {
+        refreshJob?.cancel()
+        recentsRefreshJob?.cancel()
+        activeCallJob?.cancel()
+        super.onCleared()
     }
 }
