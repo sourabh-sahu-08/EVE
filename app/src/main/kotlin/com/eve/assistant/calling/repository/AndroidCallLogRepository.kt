@@ -148,6 +148,90 @@ class AndroidCallLogRepository(
         return null
     }
 
+    override fun getCallsInRange(
+        startMillis: Long,
+        endMillis: Long,
+        typeFilter: CallType?,
+        limit: Int
+    ): List<CallLogEntry> {
+        if (!hasPermission()) return emptyList()
+
+        val entries = mutableListOf<CallLogEntry>()
+        val projection = arrayOf(
+            CallLog.Calls._ID,
+            CallLog.Calls.NUMBER,
+            CallLog.Calls.CACHED_NAME,
+            CallLog.Calls.TYPE,
+            CallLog.Calls.DATE,
+            CallLog.Calls.DURATION
+        )
+
+        val selectionParts = mutableListOf(
+            "${CallLog.Calls.DATE} >= ?",
+            "${CallLog.Calls.DATE} < ?"
+        )
+        val args = mutableListOf(startMillis.toString(), endMillis.toString())
+
+        if (typeFilter != null) {
+            val androidType = toAndroidCallType(typeFilter)
+            if (androidType != null) {
+                selectionParts.add("${CallLog.Calls.TYPE} = ?")
+                args.add(androidType.toString())
+            }
+        }
+
+        val sortOrder = "${CallLog.Calls.DATE} DESC"
+
+        try {
+            val cursor: Cursor? = context.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                projection,
+                selectionParts.joinToString(" AND "),
+                args.toTypedArray(),
+                sortOrder
+            )
+
+            cursor?.use { c ->
+                val idIdx = c.getColumnIndex(CallLog.Calls._ID)
+                val numIdx = c.getColumnIndex(CallLog.Calls.NUMBER)
+                val nameIdx = c.getColumnIndex(CallLog.Calls.CACHED_NAME)
+                val typeIdx = c.getColumnIndex(CallLog.Calls.TYPE)
+                val dateIdx = c.getColumnIndex(CallLog.Calls.DATE)
+                val durIdx = c.getColumnIndex(CallLog.Calls.DURATION)
+
+                while (c.moveToNext() && entries.size < limit) {
+                    val id = if (idIdx >= 0) c.getLong(idIdx) else 0L
+                    val rawNum = if (numIdx >= 0) c.getString(numIdx) ?: "" else ""
+                    var cachedName = if (nameIdx >= 0) c.getString(nameIdx) else null
+                    val rawType = if (typeIdx >= 0) c.getInt(typeIdx) else 0
+                    val date = if (dateIdx >= 0) c.getLong(dateIdx) else 0L
+                    val duration = if (durIdx >= 0) c.getLong(durIdx) else 0L
+
+                    if (rawNum.isBlank()) continue
+
+                    if (cachedName.isNullOrBlank() && contactRepository != null) {
+                        cachedName = contactRepository.getContactByNumber(rawNum)?.displayName
+                    }
+
+                    entries.add(
+                        CallLogEntry(
+                            id = id,
+                            number = rawNum,
+                            cachedName = cachedName,
+                            type = mapCallType(rawType),
+                            timestampMillis = date,
+                            durationSeconds = duration
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            return emptyList()
+        }
+
+        return entries
+    }
+
     private fun mapCallType(type: Int): CallType {
         return when (type) {
             CallLog.Calls.INCOMING_TYPE -> CallType.INCOMING
@@ -157,5 +241,14 @@ class AndroidCallLogRepository(
             CallLog.Calls.BLOCKED_TYPE -> CallType.BLOCKED
             else -> CallType.UNKNOWN
         }
+    }
+
+    private fun toAndroidCallType(type: CallType): Int? = when (type) {
+        CallType.INCOMING -> CallLog.Calls.INCOMING_TYPE
+        CallType.OUTGOING -> CallLog.Calls.OUTGOING_TYPE
+        CallType.MISSED -> CallLog.Calls.MISSED_TYPE
+        CallType.REJECTED -> CallLog.Calls.REJECTED_TYPE
+        CallType.BLOCKED -> CallLog.Calls.BLOCKED_TYPE
+        CallType.UNKNOWN -> null
     }
 }
