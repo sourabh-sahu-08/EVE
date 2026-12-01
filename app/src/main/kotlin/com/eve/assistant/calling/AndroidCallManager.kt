@@ -82,13 +82,13 @@ class AndroidCallManager(
             if (isDefaultDialer() && telecomManager != null) {
                 val uri = Uri.fromParts("tel", cleanNumber, null)
                 telecomManager.placeCall(uri, null)
-                PlaceCallResult.Success(cleanNumber, contactName)
+                PlaceCallResult.Success(cleanNumber, contactName, confirmedByTelecom = false)
             } else {
                 val callIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$cleanNumber")).apply {
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK
                 }
                 context.startActivity(callIntent)
-                PlaceCallResult.Success(cleanNumber, contactName)
+                PlaceCallResult.Success(cleanNumber, contactName, confirmedByTelecom = false)
             }
         } catch (e: SecurityException) {
             PlaceCallResult.PermissionRequired(Manifest.permission.CALL_PHONE)
