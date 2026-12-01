@@ -1,6 +1,8 @@
 package com.eve.assistant.ui.settings
 
 import com.eve.assistant.wakeword.WakeWordState
+import com.eve.assistant.data.local.AssistantLanguage
+import com.eve.assistant.data.local.ResponseStyle
 import com.eve.assistant.data.local.SemanticMemory
 
 /**
@@ -36,10 +38,16 @@ data class SettingsUiState(
     val pitchMultiplier: Float = 1.0f,
     val isNoiseSuppressionEnabled: Boolean = true,
     val isSpeakingTest: Boolean = false,
+    val language: AssistantLanguage = AssistantLanguage.AUTO,
+    val responseStyle: ResponseStyle = ResponseStyle.CONCISE,
 
     // Privacy & Permissions
     val isMicPermissionGranted: Boolean = true,
     val isNotificationPermissionGranted: Boolean = true,
+    val isContactsPermissionGranted: Boolean = false,
+    val isCallPermissionGranted: Boolean = false,
+    val isCallLogPermissionGranted: Boolean = false,
+    val privacyStatusMessage: String? = null,
     // System Telemetry
     val appVersion: String = "1.0.0",
     val engineStatus: String = "Neural Voice Pipeline Ready",
@@ -49,5 +57,6 @@ data class SettingsUiState(
     val backendStatus: String = "Not checked",
     val memories: List<SemanticMemory> = emptyList(),
     val memoryDraft: String = "",
-    val editingMemoryId: String? = null
+    val editingMemoryId: String? = null,
+    val allowCloudMemorySharing: Boolean = false
 )
