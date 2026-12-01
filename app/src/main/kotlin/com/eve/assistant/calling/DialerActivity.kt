@@ -83,6 +83,7 @@ class DialerActivity : ComponentActivity() {
         callManager = AndroidCallManager(this)
 
         handleIntent(intent)
+        applyLockScreenPolicy(intent)
 
         setContent {
             EVETheme {
@@ -105,6 +106,16 @@ class DialerActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIntent(intent)
+        applyLockScreenPolicy(intent)
+    }
+
+    private fun applyLockScreenPolicy(intent: Intent?) {
+        val showActiveCall = intent?.getBooleanExtra(EXTRA_SHOW_ACTIVE_CALL, false) == true ||
+            CallStateHolder.callState.value.isCallActive
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(showActiveCall)
+            setTurnScreenOn(showActiveCall)
+        }
     }
 
     private fun handleIntent(intent: Intent?) {
@@ -237,8 +248,8 @@ fun DialerScreen(
                     }
                 }
 
-                // Active Call Banner (if any)
-                AnimatedVisibility(visible = activeCallState.isCallActive) {
+                // Active Call or Terminal Error Banner
+                AnimatedVisibility(visible = activeCallState.isCallActive || activeCallState.isTerminalError) {
                     ActiveCallBanner(
                         state = activeCallState,
                         onAnswer = { callManager.answerCall() },
@@ -293,7 +304,11 @@ fun DialerScreen(
                         }
                         when (val res = callManager.placeCall(inputNumber)) {
                             is PlaceCallResult.Success -> {
-                                feedbackMessage = "Calling..."
+                                feedbackMessage = if (res.confirmedByTelecom) {
+                                    "Calling..."
+                                } else {
+                                    "Call request sent to Android phone service."
+                                }
                             }
                             is PlaceCallResult.EmergencyRedirect -> {
                                 feedbackMessage = "Routed to platform emergency service."
@@ -347,6 +362,8 @@ fun ActiveCallBanner(
                 CallStateEnum.CONNECTING -> "CONNECTING..."
                 CallStateEnum.ACTIVE -> "CONNECTED: ${formatDuration(state.durationSeconds)}"
                 CallStateEnum.HOLDING -> "ON HOLD"
+                CallStateEnum.REJECTED -> state.errorMessage ?: "CALL REJECTED"
+                CallStateEnum.FAILED -> state.errorMessage ?: "CALL FAILED"
                 CallStateEnum.DISCONNECTING,
                 CallStateEnum.DISCONNECTED -> "CALL ENDED"
                 else -> ""
@@ -354,7 +371,11 @@ fun ActiveCallBanner(
 
             Text(
                 text = stateLabel,
-                color = if (state.callState == CallStateEnum.ACTIVE) EmeraldLight else ElectricCyan,
+                color = when (state.callState) {
+                    CallStateEnum.ACTIVE -> EmeraldLight
+                    CallStateEnum.REJECTED, CallStateEnum.FAILED -> NeonRed
+                    else -> ElectricCyan
+                },
                 fontSize = 13.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Medium
@@ -362,7 +383,9 @@ fun ActiveCallBanner(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            if (state.isIncomingRinging) {
+            if (state.isTerminalError) {
+                // Terminal failure/rejection message only
+            } else if (state.isIncomingRinging) {
                 // Incoming Call: Answer & Reject Buttons
                 Row(
                     modifier = Modifier.fillMaxWidth(),
