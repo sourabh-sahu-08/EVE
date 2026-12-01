@@ -2,19 +2,22 @@ package com.eve.assistant.tools
 
 /**
  * Lightweight, zero-cost deterministic intent classifier.
- * Routes device info, device action, and productivity commands to local tools while
- * passing general knowledge / conversational prompts straight to the Phase 3 AI backend.
+ * Routes device info, device action, reminder/note, memory, and call commands to local tools while
+ * passing general knowledge / conversational prompts straight to the multi-provider AI backend.
+ * Supports primary English phrasing and common Hindi voice commands.
  */
 class IntentClassifier {
 
     companion object {
         private val CONFIRM_PHRASES = setOf(
             "yes", "yeah", "yep", "yup", "sure", "ok", "okay", "confirm",
-            "go ahead", "do it", "please do", "open it", "proceed", "affirmative"
+            "go ahead", "do it", "please do", "open it", "proceed", "affirmative",
+            "haan", "han", "theek hai", "kar do", "हां", "ठीक है", "कर दो"
         )
         private val CANCEL_PHRASES = setOf(
             "no", "nope", "nah", "cancel", "stop", "never mind", "nevermind",
-            "don't", "dont", "abort", "cancel that"
+            "don't", "dont", "abort", "cancel that",
+            "nahi", "mat karo", "नहीं", "रद्द करो"
         )
 
         private val NON_APP_NOUNS = setOf(
@@ -24,6 +27,17 @@ class IntentClassifier {
         private val ALARM_REGEX = Regex(
             """(?:set\s+(?:an\s+)?alarm\s+(?:for\s+|at\s+)?|wake\s+me\s+(?:up\s+)?at\s+|alarm\s+(?:for\s+|at\s+)?)(\d{1,2})(?:[:.\s](\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?""",
             RegexOption.IGNORE_CASE
+        )
+
+        private val MEMORY_PREFIXES = listOf(
+            "remember that ",
+            "save to memory that ",
+            "remember my preference ",
+            "remember preference ",
+            "yaad rakhna ki ",
+            "yaad rakho ki ",
+            "याद रखो कि ",
+            "याद रखना कि "
         )
 
         private val NOTE_PREFIXES = listOf(
@@ -43,6 +57,11 @@ class IntentClassifier {
             """(?:https?://)?([a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[^\s]*)?)""",
             RegexOption.IGNORE_CASE
         )
+
+        private val HINDI_CALL_CONTACT_REGEX = Regex(
+            """^(.+?)\s+ko\s+(?:call|phone)\s+(?:karo|lagao)$""",
+            RegexOption.IGNORE_CASE
+        )
     }
 
     fun classify(rawInput: String, hasPendingConfirmation: Boolean = false): ToolIntent {
@@ -50,7 +69,7 @@ class IntentClassifier {
         if (trimmed.isEmpty()) return ToolIntent.GeneralChat
 
         val normalized = trimmed.lowercase()
-            .replace(Regex("""[?!.,]+$"""), "")
+            .replace(Regex("""[?!.,।]+$"""), "")
             .trim()
 
         // 1. Confirmation follow-ups take priority when an action awaits confirmation
@@ -59,6 +78,7 @@ class IntentClassifier {
             if (normalized in CANCEL_PHRASES) return ToolIntent.CancelPendingAction
         }
 
+        val strippedOriginal = stripWakePrefixPreservingCase(trimmed)
         val stripped = normalized
             .removePrefix("hey eve, ")
             .removePrefix("hey eve ")
@@ -94,12 +114,43 @@ class IntentClassifier {
             return ToolIntent.RedialLastCall
         }
 
+        // Call History Intelligence (local READ_CALL_LOG)
+        if (stripped in setOf("who called me yesterday", "did anyone call me yesterday", "calls from yesterday", "yesterday's calls", "yesterdays calls")) {
+            return ToolIntent.QueryCallsYesterday
+        }
+        if (stripped in setOf("how many missed calls do i have", "how many missed calls", "missed call count", "count my missed calls")) {
+            return ToolIntent.QueryMissedCalls(countOnly = true)
+        }
+        if (stripped in setOf("show missed calls", "show my missed calls", "what are my missed calls", "any missed calls", "missed calls", "list missed calls")) {
+            return ToolIntent.QueryMissedCalls(countOnly = false)
+        }
+        if (stripped in setOf("who called me last", "who was my last caller", "who called last", "last caller")) {
+            return ToolIntent.QueryLastCaller
+        }
+        if (stripped in setOf("show recent outgoing calls", "recent outgoing calls", "show outgoing calls", "who did i call recently")) {
+            return ToolIntent.QueryRecentOutgoingCalls
+        }
+        Regex("""^when did (.+?) (?:last )?call(?: me)?$""", RegexOption.IGNORE_CASE).matchEntire(stripped)?.let { m ->
+            val contact = m.groupValues[1].trim()
+            if (contact.isNotEmpty()) return ToolIntent.QueryContactLastCall(contact)
+        }
+
         // Contact Search
         val searchPrefixes = listOf("search contact ", "find contact ", "look up contact ", "lookup contact ")
         for (prefix in searchPrefixes) {
             if (stripped.startsWith(prefix)) {
                 val query = stripped.substring(prefix.length).trim()
                 if (query.isNotEmpty()) return ToolIntent.SearchContact(query)
+            }
+        }
+
+        // Hindi Outgoing Call phrasing ("Rahul ko call karo")
+        HINDI_CALL_CONTACT_REGEX.matchEntire(stripped)?.let { m ->
+            val target = m.groupValues[1].trim()
+            if (target.isNotEmpty()) {
+                val digits = target.replace(Regex("""[\s\-()]"""), "")
+                val isNum = digits.isNotEmpty() && digits.all { it.isDigit() || it == '+' } && digits.count { it.isDigit() } >= 3
+                return if (isNum) ToolIntent.CallNumber(digits) else ToolIntent.CallContact(target)
             }
         }
 
@@ -121,33 +172,109 @@ class IntentClassifier {
             }
         }
 
-        // 2. Productivity notes & reminders
-        if (normalized in setOf("cancel my next reminder", "cancel my next reminder", "cancel the next reminder")) return ToolIntent.CancelNextReminder
-        val move = Regex("^reschedule my next reminder in (\\d+) (minute|minutes|hour|hours)$").matchEntire(normalized)
-        if (move != null) {
-            val n = move.groupValues[1].toIntOrNull()
-            if (n != null && n in 1..10080) return ToolIntent.RescheduleNextReminder(System.currentTimeMillis() + n * if (move.groupValues[2].startsWith("hour")) 3_600_000L else 60_000L)
+        // 2. Semantic Personal Memory (English + Hindi)
+        if (stripped in setOf(
+                "don't remember this", "dont remember this", "don't remember this conversation",
+                "dont remember this conversation", "do not remember this", "do not remember this conversation",
+                "is baat ko yaad mat rakhna", "ise yaad mat rakhna", "इसे याद मत रखना",
+                "इस बातचीत को याद मत रखना", "इस बातचीत को याद मत रखो"
+            )
+        ) {
+            return ToolIntent.DoNotRememberConversation
         }
-        val absolute = Regex("^remind me to (.+) on (\\d{4}-\\d{2}-\\d{2}) at (\\d{1,2}:\\d{2})$").matchEntire(normalized)
-        if (absolute != null) {
-            val date = runCatching { java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US).apply { isLenient = false }.parse("${absolute.groupValues[2]} ${absolute.groupValues[3]}")?.time }.getOrNull()
-            if (date != null && date > System.currentTimeMillis()) return ToolIntent.ScheduleReminder(absolute.groupValues[1], date)
-        }
-        val relative = Regex("^(?:remind me to|set a reminder to) (.+) in (\\d+) (minute|minutes|hour|hours)$", RegexOption.IGNORE_CASE).matchEntire(normalized)
-        if (relative != null) {
-            val amount = relative.groupValues[2].toIntOrNull()
-            if (amount != null && amount in 1..10080) {
-                val multiplier = if (relative.groupValues[3].startsWith("hour")) 3_600_000L else 60_000L
-                return ToolIntent.ScheduleReminder(relative.groupValues[1], System.currentTimeMillis() + amount * multiplier)
+
+        for (prefix in MEMORY_PREFIXES) {
+            if (stripped.startsWith(prefix)) {
+                val content = strippedOriginal.substring(prefix.length).replace(Regex("""[?!.]+$"""), "").trim()
+                if (content.isNotEmpty()) return ToolIntent.SaveMemory(content)
             }
         }
+
+        // Update memory: "Update my preferred programming language to Java" or "Update memory about bike to my bike color is emerald green"
+        Regex("""^(?:update|change)\s+(?:my\s+)?(?:memory\s+(?:about\s+)?)?(.+?)\s+(?:memory\s+)?to\s+(.+)$""", RegexOption.IGNORE_CASE)
+            .matchEntire(strippedOriginal)?.let { m ->
+                val target = m.groupValues[1].trim()
+                val newVal = m.groupValues[2].replace(Regex("""[?!.]+$"""), "").trim()
+                if (target.isNotEmpty() && newVal.isNotEmpty() && !target.contains("volume")) {
+                    val formattedNew = if (newVal.contains(" is ", ignoreCase = true) ||
+                        newVal.contains(" are ", ignoreCase = true) ||
+                        newVal.startsWith("my ", ignoreCase = true)
+                    ) {
+                        newVal
+                    } else {
+                        "$target is $newVal"
+                    }
+                    return ToolIntent.UpdateMemory(target, formattedNew)
+                }
+            }
+
+        // Delete / forget memory: "Forget my old project details"
+        Regex("""^(?:forget|delete memory(?: about)?|remove memory(?: about)?)\s+(?:my\s+|about\s+)?(.+)$""", RegexOption.IGNORE_CASE)
+            .matchEntire(strippedOriginal)?.let { m ->
+                val target = m.groupValues[1].replace(Regex("""[?!.]+$"""), "").trim()
+                if (target.isNotEmpty()) return ToolIntent.DeleteMemory(target)
+            }
+        Regex("""^(.+?)\s+(?:ki\s+)?(?:memory|baat)\s+bhool\s+jao$""", RegexOption.IGNORE_CASE)
+            .matchEntire(stripped)?.let { m ->
+                val target = m.groupValues[1].trim()
+                if (target.isNotEmpty()) return ToolIntent.DeleteMemory(target)
+            }
+
+        // List memories
+        if (stripped in setOf(
+                "list my memories", "show my memories", "what are my memories", "read my memories",
+                "meri memories dikhao", "मेरी यादें दिखाओ", "what do you remember about me", "mere baare mein kya yaad hai"
+            )
+        ) {
+            return ToolIntent.ListMemories
+        }
+
+        // Search personal memory locally
+        Regex("""^what do you remember about\s+(.+)$""", RegexOption.IGNORE_CASE)
+            .matchEntire(stripped)?.let { m ->
+                val q = m.groupValues[1].trim()
+                if (q.isNotEmpty()) return ToolIntent.SearchMemory(q)
+            }
+        if (stripped.contains("which programming language do i prefer") ||
+            stripped.contains("what project am i currently working on") ||
+            stripped.contains("name of my previous project") ||
+            stripped.contains("continue my project from where we stopped") ||
+            stripped.startsWith("search memory ") ||
+            stripped.startsWith("search my memories for ")
+        ) {
+            val cleanedQuery = stripped
+                .removePrefix("search memory ")
+                .removePrefix("search my memories for ")
+                .trim()
+            return ToolIntent.SearchMemory(cleanedQuery.ifEmpty { stripped })
+        }
+
+        // 3. Scheduled Reminders (natural clock/tomorrow/ISO/relative MUST run before plain NOTE_PREFIXES)
+        if (stripped in setOf("cancel my next reminder", "cancel the next reminder")) {
+            return ToolIntent.CancelNextReminder
+        }
+        val move = Regex("^reschedule my next reminder in (\\d+) (minute|minutes|hour|hours)$").matchEntire(stripped)
+        if (move != null) {
+            val n = move.groupValues[1].toIntOrNull()
+            if (n != null && n in 1..10080) {
+                return ToolIntent.RescheduleNextReminder(
+                    System.currentTimeMillis() + n * if (move.groupValues[2].startsWith("hour")) 3_600_000L else 60_000L
+                )
+            }
+        }
+
+        NaturalTimeParser.parseReminder(stripped)?.let { parsed ->
+            return ToolIntent.ScheduleReminder(parsed.text, parsed.atMillis)
+        }
+
+        // Plain notes & reminder-without-time fallback
         for (prefix in NOTE_PREFIXES) {
-            if (normalized.startsWith(prefix)) {
-                val content = trimmed.substring(prefix.length).trim()
+            if (stripped.startsWith(prefix)) {
+                val content = strippedOriginal.substring(prefix.length).trim()
                 if (content.isNotEmpty()) return ToolIntent.SaveNote(content)
             }
         }
-        if (normalized in setOf(
+        if (stripped in setOf(
                 "what are my notes", "read my notes", "list my notes", "list notes",
                 "show my notes", "show notes", "what are my reminders", "read my reminders",
                 "list reminders", "my notes", "my reminders"
@@ -155,7 +282,7 @@ class IntentClassifier {
         ) {
             return ToolIntent.ListNotes
         }
-        if (normalized in setOf(
+        if (stripped in setOf(
                 "clear notes", "clear my notes", "delete all notes",
                 "clear reminders", "clear my reminders", "delete all reminders"
             )
@@ -163,8 +290,8 @@ class IntentClassifier {
             return ToolIntent.ClearNotes
         }
 
-        // 3. Alarm scheduling
-        ALARM_REGEX.find(normalized)?.let { match ->
+        // 4. Alarm scheduling
+        ALARM_REGEX.find(stripped)?.let { match ->
             val rawHour = match.groupValues[1].toIntOrNull()
             val minute = match.groupValues[2].toIntOrNull() ?: 0
             val amPm = match.groupValues[3].replace(".", "").lowercase()
@@ -180,42 +307,132 @@ class IntentClassifier {
             }
         }
 
-        // 4. Settings shortcuts
-        if (normalized.contains("setting")) {
+        // 4.5 Device Control: Flashlight, Volume, Connectivity/Settings panels, Notifications, SMS
+        if (stripped in setOf(
+                "turn on flashlight", "turn on the flashlight", "flashlight on", "torch on", "turn on torch",
+                "enable flashlight", "flashlight jalao", "torch jalao", "फ़्लैशलाइट चालू करो"
+            )
+        ) {
+            return ToolIntent.SetFlashlight(true)
+        }
+        if (stripped in setOf(
+                "turn off flashlight", "turn off the flashlight", "flashlight off", "torch off", "turn off torch",
+                "disable flashlight", "flashlight band karo", "torch band karo", "फ़्लैशलाइट बंद करो"
+            )
+        ) {
+            return ToolIntent.SetFlashlight(false)
+        }
+
+        // Volume percent control: "set media volume to 40 percent", "set ring volume to 80%"
+        Regex("""^set\s+(media|ring|ringer|alarm|notification|notifications)\s+volume\s+(?:to\s+)?(\d{1,3})\s*(?:%|percent)?$""", RegexOption.IGNORE_CASE)
+            .matchEntire(stripped)?.let { m ->
+                val stream = parseVolumeStream(m.groupValues[1])
+                val pct = m.groupValues[2].toIntOrNull()
+                if (stream != null && pct != null && pct in 0..100) {
+                    return ToolIntent.SetVolumePercent(stream, pct)
+                }
+            }
+        Regex("""^(?:what(?:'s| is)\s+(?:my\s+|the\s+)?|read\s+|check\s+)(media|ring|ringer|alarm|notification|notifications)\s+volume$""", RegexOption.IGNORE_CASE)
+            .matchEntire(stripped)?.let { m ->
+                parseVolumeStream(m.groupValues[1])?.let { return ToolIntent.ReadVolume(it) }
+            }
+
+        // Notification Assistant
+        Regex("""^(?:summarize|summarise)\s+(?:my\s+|recent\s+|latest\s+)?notifications(?:\s+from\s+(.+))?$""", RegexOption.IGNORE_CASE)
+            .matchEntire(stripped)?.let { m ->
+                val filter = m.groupValues[1].trim().takeIf { it.isNotBlank() }
+                return ToolIntent.ReadNotifications(appFilter = filter, summarize = true)
+            }
+        Regex("""^(?:read|check|show)\s+(?:my\s+)?(?:recent\s+|latest\s+)?notifications(?:\s+from\s+(.+))?$""", RegexOption.IGNORE_CASE)
+            .matchEntire(stripped)?.let { m ->
+                val filter = m.groupValues[1].trim().takeIf { it.isNotBlank() }
+                return ToolIntent.ReadNotifications(appFilter = filter, summarize = false)
+            }
+        if (stripped in setOf("mere notifications padho", "notifications padho", "नोटिफिकेशन पढ़ो")) {
+            return ToolIntent.ReadNotifications(appFilter = null, summarize = false)
+        }
+
+        // SMS Assistance
+        Regex("""^send\s+(.+?)\s+(?:a\s+)?message\s+saying\s+(.+)$""", RegexOption.IGNORE_CASE)
+            .matchEntire(strippedOriginal)?.let { m ->
+                val target = m.groupValues[1].trim()
+                val body = m.groupValues[2].replace(Regex("""[?!.]+$"""), "").trim()
+                if (target.isNotEmpty()) return ToolIntent.PrepareSms(target, body)
+            }
+        Regex("""^(?:message|text)\s+(.+?)\s+saying\s+(.+)$""", RegexOption.IGNORE_CASE)
+            .matchEntire(strippedOriginal)?.let { m ->
+                val target = m.groupValues[1].trim()
+                val body = m.groupValues[2].replace(Regex("""[?!.]+$"""), "").trim()
+                if (target.isNotEmpty()) return ToolIntent.PrepareSms(target, body)
+            }
+        Regex("""^(?:prepare\s+(?:a\s+)?(?:message|sms|text)\s+(?:for|to)|open\s+(?:a\s+)?(?:message|sms|text)\s+(?:for|to)|send\s+(?:a\s+)?(?:message|sms|text)\s+(?:for|to)|text|message)\s+(.+)$""", RegexOption.IGNORE_CASE)
+            .matchEntire(strippedOriginal)?.let { m ->
+                val target = m.groupValues[1].replace(Regex("""[?!.,]+$"""), "").trim()
+                if (target.isNotEmpty() && !target.equals("me", ignoreCase = true)) {
+                    return ToolIntent.PrepareSms(target, "")
+                }
+            }
+
+        // Direct honest system toggles -> official settings panels (Android prohibits silent toggle)
+        if (stripped in setOf("turn on bluetooth", "turn off bluetooth", "enable bluetooth", "disable bluetooth", "bluetooth on", "bluetooth off")) {
+            return ToolIntent.OpenSettings(SettingsTarget.BLUETOOTH)
+        }
+        if (stripped in setOf("turn on wifi", "turn on wi-fi", "turn off wifi", "turn off wi-fi", "open internet panel", "wifi panel")) {
+            return ToolIntent.OpenSettings(SettingsTarget.WIFI_PANEL)
+        }
+
+        // 5. Settings shortcuts
+        if (stripped.contains("setting")) {
             return when {
-                normalized.contains("wi-fi") || normalized.contains("wifi") ->
+                stripped.contains("wi-fi") || stripped.contains("wifi") ->
                     ToolIntent.OpenSettings(SettingsTarget.WIFI)
-                normalized.contains("bluetooth") ->
+                stripped.contains("bluetooth") ->
                     ToolIntent.OpenSettings(SettingsTarget.BLUETOOTH)
-                normalized.contains("battery") ->
+                stripped.contains("battery") ->
                     ToolIntent.OpenSettings(SettingsTarget.BATTERY)
-                normalized.contains("app settings") || normalized.contains("app info") ->
+                stripped.contains("display") ->
+                    ToolIntent.OpenSettings(SettingsTarget.DISPLAY)
+                stripped.contains("brightness") ->
+                    ToolIntent.OpenSettings(SettingsTarget.BRIGHTNESS)
+                stripped.contains("vibration") ->
+                    ToolIntent.OpenSettings(SettingsTarget.VIBRATION)
+                stripped.contains("sound") ->
+                    ToolIntent.OpenSettings(SettingsTarget.SOUND)
+                stripped.contains("do not disturb") || stripped.contains("dnd") ->
+                    ToolIntent.OpenSettings(SettingsTarget.DND)
+                stripped.contains("location") ->
+                    ToolIntent.OpenSettings(SettingsTarget.LOCATION)
+                stripped.contains("notification access") ->
+                    ToolIntent.OpenSettings(SettingsTarget.NOTIFICATION_LISTENER)
+                stripped.contains("app settings") || stripped.contains("app info") ->
                     ToolIntent.OpenSettings(SettingsTarget.APP_DETAILS)
-                normalized.startsWith("open ") || normalized.startsWith("go to ") || normalized.startsWith("show ") ->
+                stripped.startsWith("open ") || stripped.startsWith("go to ") || stripped.startsWith("show ") ||
+                    stripped.endsWith("kholo") ->
                     ToolIntent.OpenSettings(SettingsTarget.MAIN)
                 else -> ToolIntent.GeneralChat
             }
         }
 
-        // 5. Read-only device info tools
-        if (isTimeOrDateQuery(normalized)) return ToolIntent.GetTimeDate
-        if (isBatteryQuery(normalized)) return ToolIntent.GetBatteryStatus
-        if (isConnectivityQuery(normalized)) return ToolIntent.GetConnectivityStatus
-        if (isDeviceInfoQuery(normalized)) return ToolIntent.GetDeviceInfo
+        // 6. Read-only device info tools (English + common Hindi phrasings)
+        if (isTimeOrDateQuery(stripped)) return ToolIntent.GetTimeDate
+        if (isBatteryQuery(stripped)) return ToolIntent.GetBatteryStatus
+        if (isStorageQuery(stripped)) return ToolIntent.GetStorageInfo
+        if (isConnectivityQuery(stripped)) return ToolIntent.GetConnectivityStatus
+        if (isDeviceInfoQuery(stripped)) return ToolIntent.GetDeviceInfo
 
-        // 6. Share text action
-        if (normalized.startsWith("share this ") || normalized.startsWith("share message ")) {
-            val content = trimmed.substringAfter(' ').substringAfter(' ').trim()
+        // 7. Share text action
+        if (stripped.startsWith("share this ") || stripped.startsWith("share message ")) {
+            val content = strippedOriginal.substringAfter(' ').substringAfter(' ').trim()
             if (content.isNotEmpty()) return ToolIntent.ShareText(content)
         }
 
-        // 7. Website or app launch
-        if (normalized.startsWith("open ") || normalized.startsWith("launch ") || normalized.startsWith("go to website ")) {
+        // 8. Website or app launch
+        if (stripped.startsWith("open ") || stripped.startsWith("launch ") || stripped.startsWith("go to website ")) {
             val targetRaw = when {
-                normalized.startsWith("open website ") -> trimmed.substring(13).trim()
-                normalized.startsWith("go to website ") -> trimmed.substring(14).trim()
-                normalized.startsWith("open ") -> trimmed.substring(5).trim()
-                else -> trimmed.substring(7).trim()
+                stripped.startsWith("open website ") -> strippedOriginal.substring(13).trim()
+                stripped.startsWith("go to website ") -> strippedOriginal.substring(14).trim()
+                stripped.startsWith("open ") -> strippedOriginal.substring(5).trim()
+                else -> strippedOriginal.substring(7).trim()
             }
             val cleanTarget = targetRaw.replace(Regex("""[?!.,]+$"""), "").trim()
             if (cleanTarget.isNotEmpty()) {
@@ -241,12 +458,23 @@ class IntentClassifier {
         return ToolIntent.GeneralChat
     }
 
+    private fun stripWakePrefixPreservingCase(input: String): String {
+        val prefixes = listOf("hey eve, ", "hey eve ", "eve, ", "eve ")
+        for (p in prefixes) {
+            if (input.startsWith(p, ignoreCase = true)) {
+                return input.substring(p.length).trim()
+            }
+        }
+        return input
+    }
+
     private fun isTimeOrDateQuery(q: String): Boolean {
         val phrases = listOf(
             "what time is it", "what's the time", "whats the time", "tell me the time",
             "current time", "time now", "what date is it", "what is the date",
             "what's today's date", "whats todays date", "what is today's date",
-            "what day is today", "today's date", "todays date"
+            "what day is today", "today's date", "todays date",
+            "samay kya hua", "time kya hua", "aaj ki tarikh", "aaj kaun sa din", "समय क्या", "तारीख क्या"
         )
         return phrases.any { q == it || q.startsWith("$it ") }
     }
@@ -256,7 +484,8 @@ class IntentClassifier {
         val triggers = listOf(
             "battery level", "battery status", "battery percentage",
             "my battery", "check battery", "how much battery",
-            "is my phone charging", "is it charging"
+            "is my phone charging", "is it charging",
+            "battery kitni hai", "battery kitna hai", "बैटरी कितनी"
         )
         return q == "battery" || triggers.any { q.contains(it) }
     }
@@ -268,6 +497,22 @@ class IntentClassifier {
             "check connection", "connection status"
         )
         return triggers.any { q.contains(it) }
+    }
+
+    private fun isStorageQuery(q: String): Boolean {
+        val triggers = listOf(
+            "how much storage", "free storage", "available storage", "storage info",
+            "storage information", "storage space", "internal storage", "storage kitni hai", "स्टोरेज कितनी"
+        )
+        return triggers.any { q.contains(it) }
+    }
+
+    private fun parseVolumeStream(raw: String): VolumeStream? = when (raw.lowercase()) {
+        "media" -> VolumeStream.MEDIA
+        "ring", "ringer" -> VolumeStream.RING
+        "alarm" -> VolumeStream.ALARM
+        "notification", "notifications" -> VolumeStream.NOTIFICATION
+        else -> null
     }
 
     private fun isDeviceInfoQuery(q: String): Boolean {
