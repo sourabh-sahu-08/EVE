@@ -89,6 +89,7 @@ class FakeTextToSpeechEngine : TextToSpeechEngine {
     var shutdownCalled = false
     var currentRate: Float = 1.0f
     var currentPitch: Float = 1.0f
+    var currentLanguageTag: String? = null
     var selectedPersonality: VoicePersonality = VoicePersonality.NOVA
 
     override fun speak(text: String, utteranceId: String) {
@@ -112,6 +113,10 @@ class FakeTextToSpeechEngine : TextToSpeechEngine {
 
     override fun setVoicePersonality(personality: VoicePersonality) {
         selectedPersonality = personality
+    }
+
+    override fun setLanguage(languageTag: String?) {
+        currentLanguageTag = languageTag
     }
 
     override fun speakTestUtterance() {
@@ -145,6 +150,9 @@ class FakeAssistantRepository(
     private var url: String = "http://127.0.0.1:3000"
     var lastQuery: String? = null
     var lastHistory: List<ChatMessage> = emptyList()
+    var lastResponseStyle: String? = null
+    var lastLanguage: String? = null
+    var lastSummary: String? = null
     var queryCount = 0
 
     var simulatedUsageResult: UsageResult = UsageResult.Success(
@@ -172,10 +180,16 @@ class FakeAssistantRepository(
 
     override suspend fun interact(
         message: String,
-        history: List<ChatMessage>
+        history: List<ChatMessage>,
+        responseStyle: String,
+        language: String,
+        conversationSummary: String?
     ): AssistantResult {
         lastQuery = message
         lastHistory = history
+        lastResponseStyle = responseStyle
+        lastLanguage = language
+        lastSummary = conversationSummary
         queryCount++
         return simulatedResult
     }
