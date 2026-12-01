@@ -9,10 +9,16 @@ import com.eve.assistant.audio.SpeechRecognitionManager
 import com.eve.assistant.audio.TextToSpeechEngine
 import com.eve.assistant.audio.TextToSpeechManager
 import com.eve.assistant.audio.TtsEvent
+import com.eve.assistant.data.local.AssistantPreferences
+import com.eve.assistant.data.local.AssistantPreferencesManager
+import com.eve.assistant.data.local.AssistantPreferencesStore
 import com.eve.assistant.data.local.ConversationMemoryStore
+import com.eve.assistant.data.local.InMemoryAssistantPreferencesStore
 import com.eve.assistant.data.local.InMemoryConversationMemoryStore
+import com.eve.assistant.data.local.SemanticMemoryStore
 import com.eve.assistant.data.local.SharedPreferencesConversationMemoryStore
 import com.eve.assistant.data.local.SharedPreferencesSemanticMemoryStore
+import com.eve.assistant.data.model.AiErrorKind
 import com.eve.assistant.data.model.AssistantResult
 import com.eve.assistant.data.repository.AssistantRepository
 import com.eve.assistant.data.repository.DefaultAssistantRepository
@@ -26,6 +32,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -43,7 +51,9 @@ class HomeViewModel(
     private var ttsManager: TextToSpeechEngine? = null,
     private var assistantRepository: AssistantRepository = DefaultAssistantRepository(),
     private var toolExecutor: ToolExecutor? = null,
-    private var memoryStore: ConversationMemoryStore = InMemoryConversationMemoryStore()
+    private var memoryStore: ConversationMemoryStore = InMemoryConversationMemoryStore(),
+    private var preferencesStore: AssistantPreferencesStore = InMemoryAssistantPreferencesStore(),
+    private var semanticMemoryStore: SemanticMemoryStore? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -58,14 +68,18 @@ class HomeViewModel(
     private var ttsJob: Job? = null
     private var aiJob: Job? = null
     private var micHandoffJob: Job? = null
+    private var prefsJob: Job? = null
+    private var continuousListenJob: Job? = null
+    private var conversationSummary: String? = null
+    private var isTestUtteranceActive: Boolean = false
 
     private var appContext: Context? = null
     private var voiceSessionManager: VoiceSessionManager? = null
-    private var semanticMemoryStore: SharedPreferencesSemanticMemoryStore? = null
 
     init {
         speechManager?.let { bindSpeechManager(it) }
         ttsManager?.let { bindTtsManager(it) }
+        bindPreferencesStore(preferencesStore)
     }
 
     /**
@@ -75,7 +89,14 @@ class HomeViewModel(
         val ctx = context.applicationContext
         appContext = ctx
         assistantRepository.attachContext(ctx)
-        semanticMemoryStore = SharedPreferencesSemanticMemoryStore(ctx)
+        if (semanticMemoryStore == null) {
+            semanticMemoryStore = SharedPreferencesSemanticMemoryStore(ctx)
+        }
+        val sharedPrefs = AssistantPreferencesManager.get(ctx)
+        if (preferencesStore !== sharedPrefs) {
+            preferencesStore = sharedPrefs
+            bindPreferencesStore(sharedPrefs)
+        }
         if (speechManager == null) {
             val sm = SpeechRecognitionManager(ctx)
             speechManager = sm
@@ -86,6 +107,7 @@ class HomeViewModel(
             val tm = TextToSpeechManager(ctx)
             ttsManager = tm
             bindTtsManager(tm)
+            applyPreferencesToTts(preferencesStore.preferences.value)
         }
         if (voiceSessionManager == null) {
             voiceSessionManager = VoiceSessionManager(
@@ -99,6 +121,23 @@ class HomeViewModel(
         if (memoryStore is InMemoryConversationMemoryStore) {
             memoryStore = SharedPreferencesConversationMemoryStore(ctx)
         }
+    }
+
+    private fun bindPreferencesStore(store: AssistantPreferencesStore) {
+        prefsJob?.cancel()
+        prefsJob = store.preferences
+            .onEach { prefs ->
+                applyPreferencesToTts(prefs)
+                _uiState.update { it.copy(isHapticFeedbackEnabled = prefs.isHapticFeedbackEnabled) }
+            }
+            .launchIn(viewModelScope)
+    }
+
+    private fun applyPreferencesToTts(prefs: AssistantPreferences) {
+        ttsManager?.setVoicePersonality(prefs.selectedVoice)
+        ttsManager?.setSpeechRate(prefs.speechRate)
+        ttsManager?.setPitch(prefs.pitchMultiplier)
+        ttsManager?.setLanguage(prefs.language.tag)
     }
 
     /**
@@ -236,7 +275,7 @@ class HomeViewModel(
                     "Local Tool: ${toolResult.toolId}"
                 }
 
-                if (!toolResult.requiresConfirmation) {
+                if (!toolResult.requiresConfirmation && toolResult.toolId != "do_not_remember") {
                     recordExchange(query, toolResult.spokenResponse)
                 }
 
@@ -257,29 +296,59 @@ class HomeViewModel(
                 return@launch
             }
 
-            // Read context from the store for every request so edits/deletes/clear actions
-            // immediately affect what is sent to the configured provider.
-            val approvedFacts = semanticMemoryStore?.relevant(query).orEmpty()
+            // Personal memories stay local on-device by default and are never included in cloud AI requests
+            // unless the user explicitly enables cloud memory sharing in Personal Memory Vault settings.
+            val currentPrefs = preferencesStore.preferences.value
+            val approvedFacts = if (currentPrefs.allowCloudMemorySharing) {
+                semanticMemoryStore?.relevant(query, limit = 3).orEmpty()
+            } else {
+                emptyList()
+            }
             val factContext = if (approvedFacts.isEmpty()) emptyList() else listOf(
                 com.eve.assistant.data.model.ChatMessage(
                     role = "system",
-                    content = "User-approved persistent facts, use only when relevant: " + approvedFacts.joinToString("; ") { it.text }
+                    content = "User-approved persistent facts, use only when relevant: " +
+                        approvedFacts.joinToString("; ") { "${it.category.displayName}: ${it.text}" }
                 )
             )
-            when (val result = assistantRepository.interact(query, factContext + memoryStore.toPromptHistory(maxPairs = 10))) {
+            val result = assistantRepository.interact(
+                message = query,
+                history = factContext + memoryStore.toPromptHistory(maxPairs = 12),
+                responseStyle = currentPrefs.responseStyle.apiValue,
+                language = currentPrefs.language.name.lowercase(Locale.US).let {
+                    when (currentPrefs.language) {
+                        com.eve.assistant.data.local.AssistantLanguage.ENGLISH -> "en"
+                        com.eve.assistant.data.local.AssistantLanguage.HINDI -> "hi"
+                        com.eve.assistant.data.local.AssistantLanguage.AUTO -> "auto"
+                    }
+                },
+                conversationSummary = conversationSummary
+            )
+            when (result) {
                 is AssistantResult.Success -> {
                     val resp = result.response
-                    recordExchange(query, resp.text)
+                    resp.conversationSummary?.let { conversationSummary = it }
 
-                    val providerTag = if (resp.fallbackCount > 0) {
-                        "Fallback: ${resp.provider.uppercase()} (${resp.model})"
-                    } else {
-                        "Served by ${resp.provider.uppercase()} (${resp.model})"
+                    // Route optional backend-suggested structured action strictly through registered local tools
+                    val structuredOutcome = resp.action?.let { toolExecutor?.handleStructuredAction(it) }
+                    val finalReplyText = when {
+                        structuredOutcome != null -> structuredOutcome.spokenResponse
+                        else -> resp.text
+                    }
+                    if (structuredOutcome == null || !structuredOutcome.requiresConfirmation) {
+                        recordExchange(query, finalReplyText)
+                    }
+
+                    val providerTag = when {
+                        structuredOutcome?.requiresConfirmation == true -> "Awaiting confirmation..."
+                        resp.fallbackCount > 0 -> "Fallback: ${resp.provider.uppercase()} (${resp.model})"
+                        else -> "Served by ${resp.provider.uppercase()} (${resp.model})"
                     }
 
                     _uiState.update {
                         it.copy(
-                            lastEveResponse = resp.text,
+                            connectionStatus = ConnectionStatus.CONNECTED,
+                            lastEveResponse = finalReplyText,
                             activeProvider = resp.provider,
                             activeModel = resp.model,
                             providerLatencyMs = resp.latencyMs,
@@ -290,19 +359,18 @@ class HomeViewModel(
                     }
 
                     // Speak the response aloud via TTS
-                    ttsManager?.speak(resp.text)
+                    isTestUtteranceActive = false
+                    ttsManager?.speak(finalReplyText)
                 }
                 is AssistantResult.Error -> {
-                    val fallbackSummary = if (result.fallbackHistory.isNotEmpty()) {
-                        " [" + result.fallbackHistory.joinToString(" -> ") { "${it.provider} (${it.category})" } + "]"
-                    } else ""
-
+                    val classified = classifyAiError(result)
                     _uiState.update {
                         it.copy(
                             eveState = EveState.ERROR,
-                            errorMessage = result.message + fallbackSummary,
-                            statusMessage = "All Providers Unavailable",
-                            lastEveResponse = "I apologize, but all zero-cost AI providers are currently unavailable or in rate-limit cooldown. Please try again shortly."
+                            connectionStatus = classified.connectionStatus,
+                            errorMessage = classified.errorMessage,
+                            statusMessage = classified.statusMessage,
+                            lastEveResponse = classified.spokenMessage
                         )
                     }
                     voiceSessionManager?.onInteractionComplete()
@@ -322,6 +390,11 @@ class HomeViewModel(
                 }
             }
             is TtsEvent.Done -> {
+                val shouldContinue = preferencesStore.preferences.value.isContinuousListeningEnabled &&
+                    !isTestUtteranceActive &&
+                    WakeWordManager.state.value == WakeWordState.IDLE
+                isTestUtteranceActive = false
+
                 _uiState.update {
                     it.copy(
                         eveState = EveState.IDLE,
@@ -330,6 +403,14 @@ class HomeViewModel(
                 }
                 // Phase 4: resume wake word capture after TTS finishes
                 voiceSessionManager?.onInteractionComplete()
+
+                if (shouldContinue && speechManager?.isAvailable() == true) {
+                    continuousListenJob?.cancel()
+                    continuousListenJob = viewModelScope.launch {
+                        delay(350)
+                        startVoiceInteraction()
+                    }
+                }
             }
             is TtsEvent.Error -> {
                 _uiState.update {
@@ -422,7 +503,8 @@ class HomeViewModel(
             return
         }
 
-        // Interrupt any ongoing TTS before listening
+        // Interrupt any ongoing TTS or scheduled continuous listening before listening
+        continuousListenJob?.cancel()
         ttsManager?.stop()
 
         _uiState.update {
@@ -435,6 +517,7 @@ class HomeViewModel(
             )
         }
 
+        val languageTag = preferencesStore.preferences.value.language.tag
         val ctx = appContext
         if (ctx != null && WakeWordManager.state.value == WakeWordState.LISTENING) {
             // Pause WakeWordService first when user taps mic manually so AudioRecord releases cleanly
@@ -442,10 +525,10 @@ class HomeViewModel(
             micHandoffJob?.cancel()
             micHandoffJob = viewModelScope.launch {
                 delay(120)
-                sm.startListening()
+                sm.startListening(languageTag)
             }
         } else {
-            sm.startListening()
+            sm.startListening(languageTag)
         }
     }
 
@@ -474,6 +557,7 @@ class HomeViewModel(
      * Synthesizes an explicitly labelled test utterance to test TTS output.
      */
     fun testTtsSpeech() {
+        isTestUtteranceActive = true
         _uiState.update {
             it.copy(
                 eveState = EveState.THINKING,
@@ -527,6 +611,7 @@ class HomeViewModel(
         ttsManager?.stop()
         aiJob?.cancel()
         micHandoffJob?.cancel()
+        continuousListenJob?.cancel()
         if (_uiState.value.eveState == EveState.LISTENING || _uiState.value.eveState == EveState.SPEAKING) {
             _uiState.update {
                 it.copy(
@@ -541,10 +626,12 @@ class HomeViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        prefsJob?.cancel()
         speechJob?.cancel()
         ttsJob?.cancel()
         aiJob?.cancel()
         micHandoffJob?.cancel()
+        continuousListenJob?.cancel()
         voiceSessionManager?.stop()
         speechManager?.destroy()
         ttsManager?.shutdown()
@@ -573,6 +660,94 @@ class HomeViewModel(
             in 17..21 -> "Good evening"
             else -> "Good night"
         }
+    }
+
+    private data class ClassifiedAiError(
+        val statusMessage: String,
+        val errorMessage: String,
+        val spokenMessage: String,
+        val connectionStatus: ConnectionStatus
+    )
+
+    private fun classifyAiError(result: AssistantResult.Error): ClassifiedAiError {
+        val cleanMessage = sanitizeSocketDetails(result.message)
+        val fallbackSummary = if (result.fallbackHistory.isNotEmpty()) {
+            " [" + result.fallbackHistory.joinToString(" -> ") { "${it.provider} (${it.category})" } + "]"
+        } else ""
+
+        val resolvedKind = result.errorKind ?: inferErrorKind(result, cleanMessage)
+
+        return when (resolvedKind) {
+            AiErrorKind.BACKEND_CONNECTION_ERROR -> ClassifiedAiError(
+                statusMessage = "Backend Connection Error",
+                errorMessage = cleanMessage,
+                spokenMessage = "I cannot connect to the EVE backend server. Please verify the backend is running and ADB reverse is active.",
+                connectionStatus = ConnectionStatus.OFFLINE
+            )
+            AiErrorKind.HTTP_ERROR -> ClassifiedAiError(
+                statusMessage = result.httpStatusCode?.let { "Backend HTTP Error ($it)" } ?: "Backend HTTP Error",
+                errorMessage = cleanMessage,
+                spokenMessage = "The EVE backend returned an HTTP error${result.httpStatusCode?.let { " ($it)" } ?: ""}. Please check the server logs.",
+                connectionStatus = ConnectionStatus.CONNECTED
+            )
+            AiErrorKind.PROVIDER_RATE_LIMIT -> ClassifiedAiError(
+                statusMessage = "Provider Rate Limit",
+                errorMessage = cleanMessage + fallbackSummary,
+                spokenMessage = "AI provider rate limits are currently active. Please wait a moment and try again.",
+                connectionStatus = ConnectionStatus.CONNECTED
+            )
+            AiErrorKind.PROVIDER_AUTH_ERROR -> ClassifiedAiError(
+                statusMessage = "Provider Authentication Error",
+                errorMessage = cleanMessage + fallbackSummary,
+                spokenMessage = "AI provider authentication failed. Please verify your configured API credentials.",
+                connectionStatus = ConnectionStatus.CONNECTED
+            )
+            AiErrorKind.ALL_PROVIDERS_EXHAUSTED -> ClassifiedAiError(
+                statusMessage = "All Providers Unavailable",
+                errorMessage = cleanMessage + fallbackSummary,
+                spokenMessage = "I apologize, but all zero-cost AI providers are currently unavailable or in rate-limit cooldown. Please try again shortly.",
+                connectionStatus = ConnectionStatus.CONNECTED
+            )
+            AiErrorKind.UNEXPECTED_RESPONSE -> ClassifiedAiError(
+                statusMessage = "Unexpected Response Error",
+                errorMessage = cleanMessage,
+                spokenMessage = "I received an unexpected response from the EVE backend. Please try again.",
+                connectionStatus = ConnectionStatus.CONNECTED
+            )
+        }
+    }
+
+    private fun inferErrorKind(result: AssistantResult.Error, cleanMessage: String): AiErrorKind {
+        if (result.fallbackHistory.isEmpty()) {
+            return when {
+                result.httpStatusCode == 401 || result.httpStatusCode == 403 -> AiErrorKind.PROVIDER_AUTH_ERROR
+                result.httpStatusCode == 429 -> AiErrorKind.PROVIDER_RATE_LIMIT
+                result.httpStatusCode != null -> AiErrorKind.HTTP_ERROR
+                cleanMessage.contains("unexpected response", ignoreCase = true) ||
+                    cleanMessage.contains("non-JSON", ignoreCase = true) ||
+                    cleanMessage.contains("incomplete response", ignoreCase = true) ||
+                    cleanMessage.contains("empty response", ignoreCase = true) -> AiErrorKind.UNEXPECTED_RESPONSE
+                cleanMessage.startsWith("HTTP error", ignoreCase = true) -> AiErrorKind.HTTP_ERROR
+                else -> AiErrorKind.BACKEND_CONNECTION_ERROR
+            }
+        }
+
+        val categories = result.fallbackHistory.map { it.category.uppercase() }
+        return when {
+            categories.all { it == "AUTH_ERROR" } -> AiErrorKind.PROVIDER_AUTH_ERROR
+            categories.all { it == "RATE_LIMIT" } -> AiErrorKind.PROVIDER_RATE_LIMIT
+            result.fallbackHistory.size >= 2 -> AiErrorKind.ALL_PROVIDERS_EXHAUSTED
+            else -> AiErrorKind.HTTP_ERROR
+        }
+    }
+
+    private fun sanitizeSocketDetails(message: String): String {
+        val cleaned = message
+            .replace(Regex("""on\s+com\.android\.okhttp\.[^\s]+""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""com\.android\.okhttp\.[A-Za-z0-9_.$@]+""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""Address@[0-9a-fA-F]+""", RegexOption.IGNORE_CASE), "")
+            .trim()
+        return cleaned.ifBlank { "Backend connection error occurred." }
     }
 
     private fun formatCurrentTime(): String {
