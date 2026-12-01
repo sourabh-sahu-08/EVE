@@ -4,7 +4,9 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
@@ -24,24 +26,28 @@ class VoiceSessionManager(
     private val context: Context,
     private val onWakeWordDetected: () -> Unit,
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var scope: CoroutineScope? = null
+    private var collectionJob: Job? = null
+    private var resumeJob: Job? = null
     private var isStarted = false
 
     fun start() {
         if (isStarted) return
         isStarted = true
-        WakeWordService.events
+        val activeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        scope = activeScope
+        collectionJob = WakeWordService.events
             .onEach { event ->
                 WakeWordManager.onServiceEvent(event)
                 if (event is WakeWordEvent.Detected) {
-                    Log.i(TAG, "Hey Eve detected -> triggering SpeechRecognizer")
-                    scope.launch(Dispatchers.Main) {
+                    runCatching { Log.i(TAG, "Hey Eve detected -> triggering SpeechRecognizer") }
+                    activeScope.launch(Dispatchers.Main) {
                         onWakeWordDetected()
                     }
                 }
             }
-            .launchIn(scope)
-        Log.d(TAG, "VoiceSessionManager started")
+            .launchIn(activeScope)
+        runCatching { Log.d(TAG, "VoiceSessionManager started") }
     }
 
     /**
@@ -53,8 +59,10 @@ class VoiceSessionManager(
         if (current != WakeWordState.PAUSED && current != WakeWordState.DETECTED) return
         if (!WakeWordSettings(context).isAlwaysOnEnabled) return
 
-        scope.launch {
-            Log.d(TAG, "Interaction complete — resuming wake word in ${RESUME_DELAY_MS}ms")
+        val activeScope = scope ?: return
+        resumeJob?.cancel()
+        resumeJob = activeScope.launch {
+            runCatching { Log.d(TAG, "Interaction complete — resuming wake word in ${RESUME_DELAY_MS}ms") }
             delay(RESUME_DELAY_MS)
             WakeWordManager.resumeAfterSpeech(context)
         }
@@ -65,5 +73,11 @@ class VoiceSessionManager(
 
     fun stop() {
         isStarted = false
+        resumeJob?.cancel()
+        resumeJob = null
+        collectionJob?.cancel()
+        collectionJob = null
+        scope?.cancel()
+        scope = null
     }
 }
