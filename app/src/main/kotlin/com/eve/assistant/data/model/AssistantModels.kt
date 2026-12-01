@@ -20,6 +20,13 @@ data class FallbackStep(
     val durationMs: Long
 )
 
+data class StructuredAction(
+    val type: String,
+    val params: Map<String, String> = emptyMap(),
+    val requiresConfirmation: Boolean = true,
+    val clarificationQuestion: String? = null
+)
+
 data class InteractResponse(
     val text: String,
     val provider: String,
@@ -27,12 +34,28 @@ data class InteractResponse(
     val latencyMs: Long,
     val fallbackCount: Int,
     val fallbackHistory: List<FallbackStep>,
-    val tokens: TokenUsage
+    val tokens: TokenUsage,
+    val action: StructuredAction? = null,
+    val conversationSummary: String? = null
 )
+
+enum class AiErrorKind {
+    BACKEND_CONNECTION_ERROR,
+    HTTP_ERROR,
+    PROVIDER_RATE_LIMIT,
+    PROVIDER_AUTH_ERROR,
+    ALL_PROVIDERS_EXHAUSTED,
+    UNEXPECTED_RESPONSE
+}
 
 sealed interface AssistantResult {
     data class Success(val response: InteractResponse) : AssistantResult
-    data class Error(val message: String, val fallbackHistory: List<FallbackStep> = emptyList()) : AssistantResult
+    data class Error(
+        val message: String,
+        val fallbackHistory: List<FallbackStep> = emptyList(),
+        val errorKind: AiErrorKind? = null,
+        val httpStatusCode: Int? = null
+    ) : AssistantResult
 }
 
 data class UsageTotals(
