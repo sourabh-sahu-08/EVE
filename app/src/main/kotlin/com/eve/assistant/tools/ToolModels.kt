@@ -6,8 +6,16 @@ package com.eve.assistant.tools
 enum class SettingsTarget {
     MAIN,
     WIFI,
+    WIFI_PANEL,
     BLUETOOTH,
     BATTERY,
+    DISPLAY,
+    BRIGHTNESS,
+    SOUND,
+    VIBRATION,
+    DND,
+    LOCATION,
+    NOTIFICATION_LISTENER,
     APP_DETAILS
 }
 
@@ -18,7 +26,15 @@ sealed interface ToolIntent {
     data object GetTimeDate : ToolIntent
     data object GetBatteryStatus : ToolIntent
     data object GetConnectivityStatus : ToolIntent
+    data object GetStorageInfo : ToolIntent
     data object GetDeviceInfo : ToolIntent
+
+    data class SetFlashlight(val enabled: Boolean) : ToolIntent
+    data class SetVolumePercent(val stream: VolumeStream, val percent: Int) : ToolIntent
+    data class ReadVolume(val stream: VolumeStream) : ToolIntent
+
+    data class PrepareSms(val contactQuery: String, val messageBody: String = "") : ToolIntent
+    data class ReadNotifications(val appFilter: String? = null, val summarize: Boolean = false) : ToolIntent
 
     data class OpenApp(val appName: String) : ToolIntent
     data class SetAlarm(val hour24: Int, val minute: Int, val label: String = "EVE Alarm") : ToolIntent
@@ -30,6 +46,12 @@ sealed interface ToolIntent {
     data class ShareText(val content: String) : ToolIntent
 
     data class SaveNote(val content: String) : ToolIntent
+    data class SaveMemory(val content: String) : ToolIntent
+    data class SearchMemory(val query: String) : ToolIntent
+    data class UpdateMemory(val targetQuery: String, val newContent: String) : ToolIntent
+    data class DeleteMemory(val targetQuery: String) : ToolIntent
+    data object ListMemories : ToolIntent
+    data object DoNotRememberConversation : ToolIntent
     data object ListNotes : ToolIntent
     data object ClearNotes : ToolIntent
 
@@ -42,6 +64,11 @@ sealed interface ToolIntent {
     data object EndActiveCall : ToolIntent
     data class MuteActiveCall(val muted: Boolean) : ToolIntent
     data class ToggleSpeaker(val speakerOn: Boolean) : ToolIntent
+    data object QueryCallsYesterday : ToolIntent
+    data class QueryMissedCalls(val countOnly: Boolean = false) : ToolIntent
+    data object QueryLastCaller : ToolIntent
+    data class QueryContactLastCall(val contactName: String) : ToolIntent
+    data object QueryRecentOutgoingCalls : ToolIntent
 
     data object ConfirmPendingAction : ToolIntent
     data object CancelPendingAction : ToolIntent
