@@ -4,7 +4,11 @@ import com.eve.assistant.calling.model.ActiveCallState
 import kotlinx.coroutines.flow.StateFlow
 
 sealed interface PlaceCallResult {
-    data class Success(val phoneNumber: String, val contactName: String?) : PlaceCallResult
+    data class Success(
+        val phoneNumber: String,
+        val contactName: String?,
+        val confirmedByTelecom: Boolean = true
+    ) : PlaceCallResult
     data class PermissionRequired(val permission: String) : PlaceCallResult
     data class Error(val message: String) : PlaceCallResult
     data class EmergencyRedirect(val phoneNumber: String) : PlaceCallResult
