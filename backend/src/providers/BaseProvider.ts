@@ -92,7 +92,9 @@ export abstract class BaseProvider implements AIProvider {
   protected classifyError(error: unknown, statusCode?: number): ProviderError {
     if (error instanceof ProviderError) return error;
 
-    const errMsg = error instanceof Error ? error.message : String(error);
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    // Strip any accidental query-string key/token parameters before logging or returning
+    const errMsg = rawMsg.replace(/([?&](?:key|api_key|token)=)[^&\s]+/gi, '$1[REDACTED]');
 
     // Timeout detection
     if (errMsg.toLowerCase().includes('timeout') || errMsg.toLowerCase().includes('aborted')) {
