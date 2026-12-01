@@ -42,6 +42,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.eve.assistant.data.local.AssistantLanguage
+import com.eve.assistant.data.local.ResponseStyle
 import com.eve.assistant.ui.components.EveIcons
 import com.eve.assistant.ui.components.GlassCard
 import com.eve.assistant.ui.theme.BackgroundGradient
@@ -329,6 +331,93 @@ fun VoiceSettingsScreen(
                             uncheckedThumbColor = TextTertiary,
                             uncheckedTrackColor = GlassSurface
                         )
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Section 4: Speech Language & Response Length
+            Text(
+                text = "LANGUAGE & RESPONSE STYLE",
+                color = TextTertiary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 1.0.sp
+            )
+
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = "Recognition & Voice Language",
+                        color = TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AssistantLanguage.entries.forEach { lang ->
+                            val selected = uiState.language == lang
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) ElectricCyan.copy(alpha = 0.16f) else GlassSurface)
+                                    .border(1.dp, if (selected) ElectricCyan else GlassBorder, RoundedCornerShape(10.dp))
+                                    .clickable { viewModel.selectLanguage(lang) }
+                                    .padding(vertical = 10.dp, horizontal = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = lang.displayName.substringBefore(" ("),
+                                    color = if (selected) ElectricCyan else TextSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "AI Response Length",
+                        color = TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ResponseStyle.entries.forEach { style ->
+                            val selected = uiState.responseStyle == style
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) CyberViolet.copy(alpha = 0.22f) else GlassSurface)
+                                    .border(1.dp, if (selected) CyberViolet else GlassBorder, RoundedCornerShape(10.dp))
+                                    .clickable { viewModel.selectResponseStyle(style) }
+                                    .padding(vertical = 10.dp, horizontal = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = style.displayName,
+                                    color = if (selected) ElectricCyan else TextSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = uiState.responseStyle.description,
+                        color = TextTertiary,
+                        fontSize = 11.sp
                     )
                 }
             }
