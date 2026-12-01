@@ -2,6 +2,7 @@ package com.eve.assistant.ui.home
 
 import com.eve.assistant.audio.SpeechEvent
 import com.eve.assistant.audio.TtsEvent
+import com.eve.assistant.data.model.AiErrorKind
 import com.eve.assistant.data.model.AssistantResult
 import com.eve.assistant.data.model.FallbackStep
 import com.eve.assistant.data.model.InteractResponse
@@ -173,9 +174,11 @@ class HomeViewModelTest {
     @Test
     fun aiError_showsHonestFailureAndDoesNotSpeakFakeAi() = runTest {
         fakeAssistantRepo.simulatedResult = AssistantResult.Error(
-            message = "All AI providers failed. Rate limits active.",
+            message = "All AI providers failed or are unavailable.",
             fallbackHistory = listOf(
-                FallbackStep("groq", "default", "429", "RATE_LIMIT", 50)
+                FallbackStep("groq", "default", "429", "RATE_LIMIT", 50),
+                FallbackStep("gemini", "default", "503", "SERVER_ERROR", 80),
+                FallbackStep("ollama", "qwen2.5:7b", "Connection refused", "NETWORK_ERROR", 15)
             )
         )
 
@@ -184,8 +187,103 @@ class HomeViewModelTest {
 
         val state = viewModel.uiState.value
         assertEquals(EveState.ERROR, state.eveState)
+        assertEquals(ConnectionStatus.CONNECTED, state.connectionStatus)
         assertTrue(state.errorMessage!!.contains("All AI providers failed"))
         assertEquals("All Providers Unavailable", state.statusMessage)
+        assertNull(fakeTtsEngine.lastSpokenText)
+    }
+
+    @Test
+    fun aiError_emptyFallbackHistory_displaysBackendConnectionError() = runTest {
+        fakeAssistantRepo.simulatedResult = AssistantResult.Error(
+            message = "unexpected end of stream on com.android.okhttp.Address@1a2b3c4d",
+            fallbackHistory = emptyList()
+        )
+
+        viewModel.processAiQuery("Hello EVE")
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertEquals(EveState.ERROR, state.eveState)
+        assertEquals(ConnectionStatus.OFFLINE, state.connectionStatus)
+        assertEquals("Backend Connection Error", state.statusMessage)
+        assertFalse(state.errorMessage.orEmpty().contains("com.android.okhttp"))
+        assertFalse(state.errorMessage.orEmpty().contains("Address@"))
+        assertNull(fakeTtsEngine.lastSpokenText)
+    }
+
+    @Test
+    fun aiError_httpError_distinguishesFromAllProvidersUnavailable() = runTest {
+        fakeAssistantRepo.simulatedResult = AssistantResult.Error(
+            message = "EVE backend returned HTTP 500.",
+            fallbackHistory = emptyList(),
+            errorKind = AiErrorKind.HTTP_ERROR,
+            httpStatusCode = 500
+        )
+
+        viewModel.processAiQuery("Test HTTP error")
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertEquals(EveState.ERROR, state.eveState)
+        assertEquals(ConnectionStatus.CONNECTED, state.connectionStatus)
+        assertEquals("Backend HTTP Error (500)", state.statusMessage)
+        assertNull(fakeTtsEngine.lastSpokenText)
+    }
+
+    @Test
+    fun aiError_rateLimit_distinguishesFromAllProvidersUnavailable() = runTest {
+        fakeAssistantRepo.simulatedResult = AssistantResult.Error(
+            message = "Groq rate limit active.",
+            fallbackHistory = listOf(
+                FallbackStep("groq", "llama-3.3-70b-versatile", "429", "RATE_LIMIT", 40)
+            )
+        )
+
+        viewModel.processAiQuery("Test rate limit")
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertEquals(EveState.ERROR, state.eveState)
+        assertEquals("Provider Rate Limit", state.statusMessage)
+        assertNull(fakeTtsEngine.lastSpokenText)
+    }
+
+    @Test
+    fun aiError_authError_distinguishesProviderAuthFailure() = runTest {
+        fakeAssistantRepo.simulatedResult = AssistantResult.Error(
+            message = "Invalid API key.",
+            fallbackHistory = listOf(
+                FallbackStep("groq", "default", "401 Unauthorized", "AUTH_ERROR", 25),
+                FallbackStep("gemini", "default", "401 Unauthorized", "AUTH_ERROR", 20)
+            )
+        )
+
+        viewModel.processAiQuery("Test auth failure")
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertEquals(EveState.ERROR, state.eveState)
+        assertEquals("Provider Authentication Error", state.statusMessage)
+        assertNull(fakeTtsEngine.lastSpokenText)
+    }
+
+    @Test
+    fun aiError_unexpectedResponse_distinguishesParseErrors() = runTest {
+        fakeAssistantRepo.simulatedResult = AssistantResult.Error(
+            message = "Received an unexpected non-JSON response from EVE backend.",
+            fallbackHistory = emptyList(),
+            errorKind = AiErrorKind.UNEXPECTED_RESPONSE,
+            httpStatusCode = 200
+        )
+
+        viewModel.processAiQuery("Test unexpected payload")
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertEquals(EveState.ERROR, state.eveState)
+        assertEquals("Unexpected Response Error", state.statusMessage)
+        assertNull(fakeTtsEngine.lastSpokenText)
     }
 
     @Test
