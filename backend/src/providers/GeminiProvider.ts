@@ -33,15 +33,30 @@ export class GeminiProvider extends BaseProvider {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 20000); // 20s timeout
 
-    // Transform messages to Gemini API format
+    // Transform messages to Gemini API format, routing 'system' role to systemInstruction
+    const systemParts: Array<{ text: string }> = [];
+    if (request.systemPrompt && request.systemPrompt.trim().length > 0) {
+      systemParts.push({ text: request.systemPrompt.trim() });
+    }
+
     const contents: Array<{ role: string; parts: Array<{ text: string }> }> = [];
 
     for (const msg of request.messages) {
+      if (msg.role === 'system') {
+        if (msg.content && msg.content.trim().length > 0) {
+          systemParts.push({ text: msg.content.trim() });
+        }
+        continue;
+      }
       const role = msg.role === 'assistant' ? 'model' : 'user';
       contents.push({
         role,
         parts: [{ text: msg.content }]
       });
+    }
+
+    if (contents.length === 0) {
+      contents.push({ role: 'user', parts: [{ text: 'Hello' }] });
     }
 
     const body: any = {
@@ -52,18 +67,21 @@ export class GeminiProvider extends BaseProvider {
       }
     };
 
-    if (request.systemPrompt) {
+    if (systemParts.length > 0) {
       body.systemInstruction = {
-        parts: [{ text: request.systemPrompt }]
+        parts: systemParts
       };
     }
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
     try {
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
         body: JSON.stringify(body),
         signal: controller.signal
       });
@@ -140,8 +158,11 @@ export class GeminiProvider extends BaseProvider {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 6000);
 
-      const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${env.GEMINI_API_KEY}`;
-      const res = await fetch(url, { signal: controller.signal });
+      const url = 'https://generativelanguage.googleapis.com/v1beta/models';
+      const res = await fetch(url, {
+        headers: { 'x-goog-api-key': env.GEMINI_API_KEY! },
+        signal: controller.signal
+      });
 
       clearTimeout(timeout);
       const latencyMs = Date.now() - startTime;
