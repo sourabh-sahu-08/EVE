@@ -10,7 +10,13 @@ interface AssistantRepository {
     fun attachContext(context: Context) {}
     fun setServerUrl(url: String)
     fun getServerUrl(): String
-    suspend fun interact(message: String, history: List<ChatMessage> = emptyList()): AssistantResult
+    suspend fun interact(
+        message: String,
+        history: List<ChatMessage> = emptyList(),
+        responseStyle: String = "concise",
+        language: String = "auto",
+        conversationSummary: String? = null
+    ): AssistantResult
     suspend fun fetchUsageDashboard(): UsageResult
 }
 
@@ -30,9 +36,18 @@ class DefaultAssistantRepository(
 
     override suspend fun interact(
         message: String,
-        history: List<ChatMessage>
+        history: List<ChatMessage>,
+        responseStyle: String,
+        language: String,
+        conversationSummary: String?
     ): AssistantResult {
-        return apiClient.interact(message, history)
+        return apiClient.interact(
+            message = message,
+            history = history,
+            responseStyle = responseStyle,
+            language = language,
+            conversationSummary = conversationSummary
+        )
     }
 
     override suspend fun fetchUsageDashboard(): UsageResult {
