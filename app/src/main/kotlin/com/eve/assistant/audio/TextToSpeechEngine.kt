@@ -18,6 +18,7 @@ interface TextToSpeechEngine {
     fun setSpeechRate(rate: Float)
     fun setPitch(pitch: Float)
     fun setVoicePersonality(personality: VoicePersonality)
+    fun setLanguage(languageTag: String?) {}
     fun speakTestUtterance()
     fun shutdown()
 }
