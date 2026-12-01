@@ -68,11 +68,13 @@ enum class CallStateEnum {
     ACTIVE,
     HOLDING,
     DISCONNECTING,
-    DISCONNECTED
+    DISCONNECTED,
+    REJECTED,
+    FAILED
 }
 
 /**
- * Comprehensive state of an active or incoming call session in EVE.
+ * Comprehensive state of an active, incoming, or recently ended call session in EVE.
  */
 data class ActiveCallState(
     val callState: CallStateEnum = CallStateEnum.IDLE,
@@ -82,6 +84,7 @@ data class ActiveCallState(
     val isMuted: Boolean = false,
     val isSpeakerOn: Boolean = false,
     val isHolding: Boolean = false,
+    val supportsInCallControls: Boolean = false,
     val errorMessage: String? = null
 ) {
     val isCallActive: Boolean
@@ -95,4 +98,7 @@ data class ActiveCallState(
 
     val isIncomingRinging: Boolean
         get() = callState == CallStateEnum.RINGING
+
+    val isTerminalError: Boolean
+        get() = callState == CallStateEnum.FAILED || callState == CallStateEnum.REJECTED
 }
