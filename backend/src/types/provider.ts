@@ -5,12 +5,44 @@ export interface ChatMessage {
   content: string;
 }
 
+export type ResponseStyle = 'concise' | 'balanced' | 'detailed';
+export type AssistantLanguage = 'auto' | 'en' | 'hi';
+
+export type AllowedActionType =
+  | 'call_contact'
+  | 'call_number'
+  | 'search_contact'
+  | 'redial_call'
+  | 'open_app'
+  | 'open_settings'
+  | 'open_website'
+  | 'set_alarm'
+  | 'schedule_reminder'
+  | 'save_note'
+  | 'save_memory'
+  | 'search_memory'
+  | 'update_memory'
+  | 'delete_memory'
+  | 'list_memories'
+  | 'list_notes'
+  | 'device_info';
+
+export interface StructuredAction {
+  type: AllowedActionType;
+  params: Record<string, string | number | boolean>;
+  requiresConfirmation: boolean;
+  clarificationQuestion?: string;
+}
+
 export interface AIRequest {
   messages: ChatMessage[];
   model?: string;
   maxTokens?: number;
   temperature?: number;
   systemPrompt?: string;
+  responseStyle?: ResponseStyle;
+  language?: AssistantLanguage;
+  conversationSummary?: string;
 }
 
 export interface TokenUsage {
@@ -37,6 +69,8 @@ export interface AIResponse {
   fallbackCount: number;
   fallbackHistory: FallbackStep[];
   timestamp: string;
+  action?: StructuredAction;
+  conversationSummary?: string;
 }
 
 export type HealthStatus = 'healthy' | 'degraded' | 'unavailable' | 'unconfigured';
