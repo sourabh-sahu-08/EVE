@@ -1,14 +1,15 @@
 package com.eve.assistant.calling.service
 
-import android.os.Build
 import android.telecom.Call
 import android.telecom.CallAudioState
+import android.telecom.DisconnectCause
 import android.telecom.VideoProfile
 import com.eve.assistant.calling.model.ActiveCallState
 import com.eve.assistant.calling.model.CallStateEnum
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,6 +20,8 @@ import kotlinx.coroutines.launch
 
 /**
  * Singleton state holder bridging Android's [EveInCallService] with EVE's UI and voice engine.
+ * Tracks real Telecom call states (including REJECTED and FAILED disconnect causes),
+ * guards against rapid call-switch race conditions, and cleans up on service unbind.
  */
 object CallStateHolder {
 
@@ -28,8 +31,9 @@ object CallStateHolder {
     private var activeTelecomCall: Call? = null
     private var inCallServiceRef: EveInCallService? = null
 
-    private val scope = CoroutineScope(Dispatchers.Default + Job())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var durationTimerJob: Job? = null
+    private var resetStateJob: Job? = null
 
     private val callCallback = object : Call.Callback() {
         override fun onStateChanged(call: Call, state: Int) {
@@ -43,15 +47,25 @@ object CallStateHolder {
 
     fun registerService(service: EveInCallService) {
         inCallServiceRef = service
+        _callState.update { it.copy(supportsInCallControls = true) }
     }
 
     fun unregisterService(service: EveInCallService) {
         if (inCallServiceRef == service) {
             inCallServiceRef = null
+            activeTelecomCall?.unregisterCallback(callCallback)
+            activeTelecomCall = null
+            stopDurationTimer()
+            resetStateJob?.cancel()
+            _callState.value = ActiveCallState(supportsInCallControls = false)
         }
     }
 
+    fun hasBoundService(): Boolean = inCallServiceRef != null && activeTelecomCall != null
+
     fun onCallAdded(call: Call) {
+        resetStateJob?.cancel()
+        resetStateJob = null
         activeTelecomCall?.unregisterCallback(callCallback)
         activeTelecomCall = call
         call.registerCallback(callCallback)
@@ -61,15 +75,27 @@ object CallStateHolder {
     fun onCallRemoved(call: Call) {
         if (activeTelecomCall == call) {
             call.unregisterCallback(callCallback)
+            val terminal = classifyDisconnectState(
+                disconnectCode = call.details?.disconnectCause?.code,
+                disconnectReason = call.details?.disconnectCause?.reason
+                    ?: call.details?.disconnectCause?.label?.toString()
+            )
             activeTelecomCall = null
             stopDurationTimer()
 
-            _callState.update { it.copy(callState = CallStateEnum.DISCONNECTED) }
-
-            scope.launch {
-                delay(2000)
-                _callState.update { ActiveCallState() }
+            _callState.update { current ->
+                val resolvedState = when {
+                    current.callState == CallStateEnum.REJECTED -> CallStateEnum.REJECTED
+                    current.callState == CallStateEnum.FAILED -> CallStateEnum.FAILED
+                    else -> terminal.first
+                }
+                current.copy(
+                    callState = resolvedState,
+                    errorMessage = current.errorMessage ?: terminal.second
+                )
             }
+
+            scheduleStateReset()
         }
     }
 
@@ -86,47 +112,52 @@ object CallStateHolder {
 
     fun answer(): Boolean {
         val call = activeTelecomCall ?: return false
+        if (_callState.value.callState != CallStateEnum.RINGING) return false
         return try {
             call.answer(VideoProfile.STATE_AUDIO_ONLY)
             true
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false
         }
     }
 
     fun reject(): Boolean {
         val call = activeTelecomCall ?: return false
+        if (_callState.value.callState != CallStateEnum.RINGING) return false
         return try {
             call.reject(false, null)
             true
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false
         }
     }
 
     fun hangUp(): Boolean {
         val call = activeTelecomCall ?: return false
+        if (!_callState.value.isCallActive) return false
         return try {
             call.disconnect()
             true
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false
         }
     }
 
     fun setMuted(muted: Boolean): Boolean {
         val service = inCallServiceRef ?: return false
+        if (!_callState.value.isCallActive) return false
         return try {
             service.setMuted(muted)
             _callState.update { it.copy(isMuted = muted) }
             true
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false
         }
     }
 
     fun setSpeakerOn(speakerOn: Boolean): Boolean {
         val service = inCallServiceRef ?: return false
+        if (!_callState.value.isCallActive) return false
         return try {
             val route = if (speakerOn) {
                 CallAudioState.ROUTE_SPEAKER
@@ -136,25 +167,39 @@ object CallStateHolder {
             service.setAudioRoute(route)
             _callState.update { it.copy(isSpeakerOn = speakerOn) }
             true
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false
         }
     }
 
     private fun updateFromTelecomCall(call: Call) {
         val telecomState = call.state
-        val mappedState = mapTelecomState(telecomState)
-
         val handleUri = call.details?.handle
         val rawNumber = handleUri?.schemeSpecificPart ?: ""
         val callerName = call.details?.callerDisplayName ?: ""
 
+        var errorMsg: String? = null
+        val mappedState = if (telecomState == Call.STATE_DISCONNECTED) {
+            val (termState, termErr) = classifyDisconnectState(
+                disconnectCode = call.details?.disconnectCause?.code,
+                disconnectReason = call.details?.disconnectCause?.reason
+                    ?: call.details?.disconnectCause?.label?.toString()
+            )
+            errorMsg = termErr
+            termState
+        } else {
+            mapTelecomState(telecomState)
+        }
+
         val isHolding = telecomState == Call.STATE_HOLDING
 
-        if (mappedState == CallStateEnum.ACTIVE) {
-            startDurationTimer()
-        } else if (mappedState == CallStateEnum.DISCONNECTED || mappedState == CallStateEnum.IDLE) {
-            stopDurationTimer()
+        when (mappedState) {
+            CallStateEnum.ACTIVE -> startDurationTimer()
+            CallStateEnum.DISCONNECTED,
+            CallStateEnum.REJECTED,
+            CallStateEnum.FAILED,
+            CallStateEnum.IDLE -> stopDurationTimer()
+            else -> Unit
         }
 
         _callState.update {
@@ -162,12 +207,27 @@ object CallStateHolder {
                 callState = mappedState,
                 remoteNumber = rawNumber.ifEmpty { it.remoteNumber },
                 remoteDisplayName = callerName.ifEmpty { it.remoteDisplayName },
-                isHolding = isHolding
+                isHolding = isHolding,
+                supportsInCallControls = inCallServiceRef != null,
+                errorMessage = errorMsg
             )
         }
     }
 
-    private fun mapTelecomState(state: Int): CallStateEnum {
+    internal fun classifyDisconnectState(
+        disconnectCode: Int?,
+        disconnectReason: String?
+    ): Pair<CallStateEnum, String?> {
+        return when (disconnectCode) {
+            DisconnectCause.REJECTED -> CallStateEnum.REJECTED to (disconnectReason?.takeIf { it.isNotBlank() } ?: "Call was rejected.")
+            DisconnectCause.ERROR,
+            DisconnectCause.RESTRICTED -> CallStateEnum.FAILED to (disconnectReason?.takeIf { it.isNotBlank() } ?: "Call failed to connect.")
+            DisconnectCause.BUSY -> CallStateEnum.FAILED to (disconnectReason?.takeIf { it.isNotBlank() } ?: "Line is busy.")
+            else -> CallStateEnum.DISCONNECTED to null
+        }
+    }
+
+    internal fun mapTelecomState(state: Int): CallStateEnum {
         return when (state) {
             Call.STATE_NEW,
             Call.STATE_CONNECTING,
@@ -199,14 +259,27 @@ object CallStateHolder {
         durationTimerJob = null
     }
 
+    private fun scheduleStateReset() {
+        resetStateJob?.cancel()
+        resetStateJob = scope.launch {
+            delay(2500)
+            _callState.update {
+                ActiveCallState(supportsInCallControls = inCallServiceRef != null)
+            }
+        }
+    }
+
     /**
      * For unit tests: manually simulate call states.
      */
     fun simulateStateForTest(state: ActiveCallState) {
+        resetStateJob?.cancel()
         _callState.value = state
     }
 
     fun reset() {
+        resetStateJob?.cancel()
+        resetStateJob = null
         activeTelecomCall = null
         inCallServiceRef = null
         stopDurationTimer()
