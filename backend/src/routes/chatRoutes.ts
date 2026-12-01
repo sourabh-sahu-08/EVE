@@ -11,7 +11,7 @@ export function createChatRoutes(orchestrator: AIOrchestrator): Router {
    */
   router.post('/interact', async (req: Request, res: Response) => {
     try {
-      const { message, history, model, maxTokens, temperature } = req.body;
+      const { message, history, model, maxTokens, temperature, responseStyle, language, conversationSummary } = req.body;
 
       if (!message || typeof message !== 'string' || message.trim().length === 0) {
         return res.status(400).json({
@@ -23,6 +23,18 @@ export function createChatRoutes(orchestrator: AIOrchestrator): Router {
       if (message.length > 8000 || (history !== undefined && !Array.isArray(history)) ||
           (Array.isArray(history) && history.length > 30)) {
         return res.status(400).json({ success: false, error: 'Message or conversation history exceeds supported limits.' });
+      }
+
+      if (responseStyle !== undefined && !['concise', 'balanced', 'detailed'].includes(responseStyle)) {
+        return res.status(400).json({ success: false, error: 'Invalid responseStyle.' });
+      }
+
+      if (language !== undefined && !['auto', 'en', 'hi'].includes(language)) {
+        return res.status(400).json({ success: false, error: 'Invalid language.' });
+      }
+
+      if (conversationSummary !== undefined && (typeof conversationSummary !== 'string' || conversationSummary.length > 1500)) {
+        return res.status(400).json({ success: false, error: 'Invalid conversationSummary.' });
       }
 
       const messages: ChatMessage[] = [];
@@ -47,7 +59,10 @@ export function createChatRoutes(orchestrator: AIOrchestrator): Router {
         messages,
         model,
         maxTokens: parsedTokens,
-        temperature: parsedTemperature
+        temperature: parsedTemperature,
+        responseStyle,
+        language,
+        conversationSummary
       };
 
       const response = await orchestrator.processInteraction(aiRequest);
