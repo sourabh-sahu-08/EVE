@@ -26,16 +26,17 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedButton
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.SecondaryTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.TabRowDefaults
-import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -73,6 +74,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CallManagementScreen(
     onNavigateBack: () -> Unit,
@@ -267,8 +269,8 @@ fun CallManagementScreen(
                     }
                 }
 
-                // Active Call Banner (if any)
-                AnimatedVisibility(visible = uiState.activeCallState.isCallActive) {
+                // Active Call or Terminal Error Banner
+                AnimatedVisibility(visible = uiState.activeCallState.isCallActive || uiState.activeCallState.isTerminalError) {
                     ActiveCallView(
                         state = uiState.activeCallState,
                         onAnswer = { viewModel.answerCall() },
@@ -279,14 +281,14 @@ fun CallManagementScreen(
                     )
                 }
 
-                // Tabs: Recents, Keypad, Contacts
-                TabRow(
+                // Tabs: Recents, Keypad, Contacts (Material3 SecondaryTabRow - zero deprecation)
+                SecondaryTabRow(
                     selectedTabIndex = uiState.selectedTabIndex,
                     containerColor = Color.Transparent,
                     contentColor = ElectricCyan,
-                    indicator = { tabPositions ->
+                    indicator = {
                         TabRowDefaults.SecondaryIndicator(
-                            Modifier.tabIndicatorOffset(tabPositions[uiState.selectedTabIndex]),
+                            modifier = Modifier.tabIndicatorOffset(uiState.selectedTabIndex, matchContentSize = false),
                             color = ElectricCyan
                         )
                     }
@@ -314,7 +316,10 @@ fun CallManagementScreen(
                 when (uiState.selectedTabIndex) {
                     0 -> RecentsTabContent(
                         calls = uiState.recentCalls,
+                        selectedFilter = uiState.selectedRecentsFilter,
+                        isLoading = uiState.isLoadingData,
                         hasPermission = uiState.hasCallLogPermission,
+                        onFilterSelect = { viewModel.setRecentsFilter(it) },
                         onCall = { number, name -> viewModel.placeCall(number, name) }
                     )
                     1 -> KeypadTabContent(
@@ -326,6 +331,7 @@ fun CallManagementScreen(
                     2 -> ContactsTabContent(
                         contacts = uiState.searchResults,
                         searchQuery = uiState.searchQuery,
+                        isLoading = uiState.isLoadingData,
                         hasPermission = uiState.hasContactsPermission,
                         onQueryChange = { viewModel.onSearchQueryChanged(it) },
                         onCall = { number, name -> viewModel.placeCall(number, name) }
@@ -369,12 +375,18 @@ fun ActiveCallView(
                 CallStateEnum.CONNECTING -> "CONNECTING..."
                 CallStateEnum.ACTIVE -> "CONNECTED: %02d:%02d".format(state.durationSeconds / 60, state.durationSeconds % 60)
                 CallStateEnum.HOLDING -> "ON HOLD"
+                CallStateEnum.REJECTED -> state.errorMessage ?: "CALL REJECTED"
+                CallStateEnum.FAILED -> state.errorMessage ?: "CALL FAILED"
                 else -> "CALL ENDING"
             }
 
             Text(
                 text = status,
-                color = if (state.callState == CallStateEnum.ACTIVE) EmeraldLight else ElectricCyan,
+                color = when (state.callState) {
+                    CallStateEnum.ACTIVE -> EmeraldLight
+                    CallStateEnum.REJECTED, CallStateEnum.FAILED -> NeonRed
+                    else -> ElectricCyan
+                },
                 fontSize = 12.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Medium
@@ -382,7 +394,9 @@ fun ActiveCallView(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            if (state.isIncomingRinging) {
+            if (state.isTerminalError) {
+                // Terminal error state: no controls active
+            } else if (state.isIncomingRinging) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly
@@ -411,18 +425,20 @@ fun ActiveCallView(
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(
-                        onClick = onToggleMute,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .background(if (state.isMuted) NeonAmber.copy(alpha = 0.3f) else Color.White.copy(alpha = 0.1f))
-                    ) {
-                        Icon(
-                            if (state.isMuted) EveIcons.MicOff else EveIcons.Mic,
-                            contentDescription = "Mute",
-                            tint = if (state.isMuted) NeonAmber else Color.White
-                        )
+                    if (state.supportsInCallControls) {
+                        IconButton(
+                            onClick = onToggleMute,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(if (state.isMuted) NeonAmber.copy(alpha = 0.3f) else Color.White.copy(alpha = 0.1f))
+                        ) {
+                            Icon(
+                                if (state.isMuted) EveIcons.MicOff else EveIcons.Mic,
+                                contentDescription = "Mute",
+                                tint = if (state.isMuted) NeonAmber else Color.White
+                            )
+                        }
                     }
 
                     ElevatedButton(
@@ -434,18 +450,20 @@ fun ActiveCallView(
                         Icon(EveIcons.CallEnd, contentDescription = "Hang Up", tint = Color.White)
                     }
 
-                    IconButton(
-                        onClick = onToggleSpeaker,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .background(if (state.isSpeakerOn) ElectricCyan.copy(alpha = 0.3f) else Color.White.copy(alpha = 0.1f))
-                    ) {
-                        Icon(
-                            if (state.isSpeakerOn) EveIcons.VolumeUp else EveIcons.VolumeOff,
-                            contentDescription = "Speaker",
-                            tint = if (state.isSpeakerOn) ElectricCyan else Color.White
-                        )
+                    if (state.supportsInCallControls) {
+                        IconButton(
+                            onClick = onToggleSpeaker,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(if (state.isSpeakerOn) ElectricCyan.copy(alpha = 0.3f) else Color.White.copy(alpha = 0.1f))
+                        ) {
+                            Icon(
+                                if (state.isSpeakerOn) EveIcons.VolumeUp else EveIcons.VolumeOff,
+                                contentDescription = "Speaker",
+                                tint = if (state.isSpeakerOn) ElectricCyan else Color.White
+                            )
+                        }
                     }
                 }
             }
@@ -456,7 +474,10 @@ fun ActiveCallView(
 @Composable
 fun RecentsTabContent(
     calls: List<CallLogEntry>,
+    selectedFilter: RecentsFilter = RecentsFilter.ALL,
+    isLoading: Boolean = false,
     hasPermission: Boolean,
+    onFilterSelect: (RecentsFilter) -> Unit = {},
     onCall: (String, String?) -> Unit
 ) {
     if (!hasPermission) {
@@ -470,24 +491,66 @@ fun RecentsTabContent(
         return
     }
 
-    if (calls.isEmpty()) {
+    if (isLoading && calls.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text(
-                text = "No recent calls found.",
-                color = Color.White.copy(alpha = 0.5f),
-                fontSize = 13.sp
-            )
+            CircularProgressIndicator(color = ElectricCyan)
         }
         return
     }
 
+    val filteredCalls = when (selectedFilter) {
+        RecentsFilter.ALL -> calls
+        RecentsFilter.MISSED -> calls.filter { it.type == CallType.MISSED }
+        RecentsFilter.OUTGOING -> calls.filter { it.type == CallType.OUTGOING }
+        RecentsFilter.INCOMING -> calls.filter { it.type == CallType.INCOMING }
+    }
+
     val dateFormat = remember { SimpleDateFormat("MMM dd, HH:mm", Locale.getDefault()) }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        items(calls) { entry ->
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            RecentsFilter.entries.forEach { filter ->
+                val active = selectedFilter == filter
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (active) ElectricCyan.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.06f))
+                        .clickable { onFilterSelect(filter) }
+                        .padding(vertical = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = filter.label,
+                        color = if (active) ElectricCyan else Color.White.copy(alpha = 0.65f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        if (filteredCalls.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = "No ${if (selectedFilter == RecentsFilter.ALL) "recent" else selectedFilter.label.lowercase()} calls found.",
+                    color = Color.White.copy(alpha = 0.5f),
+                    fontSize = 13.sp
+                )
+            }
+            return
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(filteredCalls) { entry ->
             GlassCard(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -545,6 +608,7 @@ fun RecentsTabContent(
                 }
             }
         }
+        }
     }
 }
 
@@ -590,6 +654,7 @@ fun KeypadTabContent(
 fun ContactsTabContent(
     contacts: List<ContactEntry>,
     searchQuery: String,
+    isLoading: Boolean = false,
     hasPermission: Boolean,
     onQueryChange: (String) -> Unit,
     onCall: (String, String?) -> Unit
@@ -601,6 +666,13 @@ fun ContactsTabContent(
                 color = Color.White.copy(alpha = 0.5f),
                 fontSize = 13.sp
             )
+        }
+        return
+    }
+
+    if (isLoading && contacts.isEmpty() && searchQuery.isBlank()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = ElectricCyan)
         }
         return
     }
