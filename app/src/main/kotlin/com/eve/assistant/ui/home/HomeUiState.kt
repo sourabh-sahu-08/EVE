@@ -43,5 +43,6 @@ data class HomeUiState(
     val activeProvider: String? = null,
     val activeModel: String? = null,
     val providerLatencyMs: Long? = null,
-    val fallbackCount: Int = 0
+    val fallbackCount: Int = 0,
+    val isHapticFeedbackEnabled: Boolean = true
 )
