@@ -1,6 +1,10 @@
 package com.eve.assistant.audio
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -42,6 +46,10 @@ class TextToSpeechManager(private val context: Context) : TextToSpeech.OnInitLis
     private var currentPitch: Float = 1.0f
     private var selectedPersonality: VoicePersonality = VoicePersonality.NOVA
     private var preferredLanguageTag: String? = null
+    private var focusRequest: AudioFocusRequest? = null
+    private val audioManager: AudioManager? by lazy {
+        runCatching { context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
+    }
 
     init {
         initialize()
@@ -56,10 +64,9 @@ class TextToSpeechManager(private val context: Context) : TextToSpeech.OnInitLis
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             tts?.let { engine ->
-                engine.language = Locale.getDefault()
                 engine.setSpeechRate(currentRate)
                 engine.setPitch(currentPitch)
-                configureVoiceForPersonality(selectedPersonality)
+                setLanguage(preferredLanguageTag)
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         _isSpeaking.value = true
@@ -68,17 +75,20 @@ class TextToSpeechManager(private val context: Context) : TextToSpeech.OnInitLis
 
                     override fun onDone(utteranceId: String?) {
                         _isSpeaking.value = false
+                        abandonTransientAudioFocus()
                         utteranceId?.let { _events.tryEmit(TtsEvent.Done(it)) }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
                         _isSpeaking.value = false
+                        abandonTransientAudioFocus()
                         utteranceId?.let { _events.tryEmit(TtsEvent.Error(it, -1)) }
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
                         _isSpeaking.value = false
+                        abandonTransientAudioFocus()
                         utteranceId?.let { _events.tryEmit(TtsEvent.Error(it, errorCode)) }
                     }
                 })
@@ -97,6 +107,7 @@ class TextToSpeechManager(private val context: Context) : TextToSpeech.OnInitLis
             return
         }
 
+        requestTransientAudioFocus()
         val params = Bundle().apply {
             putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
         }
@@ -107,6 +118,7 @@ class TextToSpeechManager(private val context: Context) : TextToSpeech.OnInitLis
 
     override fun stop() {
         tts?.stop()
+        abandonTransientAudioFocus()
         _isSpeaking.value = false
     }
 
@@ -210,8 +222,44 @@ class TextToSpeechManager(private val context: Context) : TextToSpeech.OnInitLis
             tts?.shutdown()
         } catch (_: Exception) {
         }
+        abandonTransientAudioFocus()
         tts = null
         _isInitialized.value = false
         _isSpeaking.value = false
+    }
+
+    private fun requestTransientAudioFocus() {
+        val am = audioManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setOnAudioFocusChangeListener { }
+                    .build()
+                focusRequest = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            }
+        }
+    }
+
+    private fun abandonTransientAudioFocus() {
+        val am = audioManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                focusRequest?.let { am.abandonAudioFocusRequest(it) }
+                focusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(null)
+            }
+        }
     }
 }
