@@ -14,6 +14,8 @@ enum class WakeWordState {
     DETECTED,
     /** TTS is speaking — mic is released to avoid feedback. Detection resumes after. */
     PAUSED,
-    /** Unrecoverable error (permission denied, model load failure, etc.). */
+    /** Recoverable error (permission denied, temporary mic unavailability, etc.). */
     ERROR,
+    /** Wake-word model or native runtime is incompatible/unavailable; manual voice still works. */
+    UNAVAILABLE,
 }
