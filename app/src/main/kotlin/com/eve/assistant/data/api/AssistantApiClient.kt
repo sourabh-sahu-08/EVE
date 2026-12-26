@@ -162,6 +162,7 @@ class AssistantApiClient(
                     val fallbackHistory = parseFallbackHistory(respObj.optJSONArray("fallbackHistory"))
                     val actionObj = respObj.optJSONObject("action")
                     val action = actionObj?.let { parseStructuredAction(it) }
+                    val planSteps = parseStructuredPlanSteps(respObj.optJSONArray("planSteps"))
                     val summary = respObj.optString("conversationSummary", "")
                         .takeIf { it.isNotBlank() && it != "null" }
 
@@ -175,6 +176,7 @@ class AssistantApiClient(
                             fallbackHistory = fallbackHistory,
                             tokens = tokens,
                             action = action,
+                            planSteps = planSteps,
                             conversationSummary = summary
                         )
                     )
@@ -322,6 +324,16 @@ class AssistantApiClient(
             requiresConfirmation = obj.optBoolean("requiresConfirmation", true),
             clarificationQuestion = clarification
         )
+    }
+
+    private fun parseStructuredPlanSteps(arr: JSONArray?): List<StructuredAction> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length().coerceAtMost(5)) {
+                val obj = arr.optJSONObject(i) ?: continue
+                parseStructuredAction(obj)?.let { add(it) }
+            }
+        }
     }
 
     private fun parseFallbackHistory(fallbackArray: JSONArray?): List<FallbackStep> {
