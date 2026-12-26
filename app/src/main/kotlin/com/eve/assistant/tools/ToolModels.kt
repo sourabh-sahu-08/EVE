@@ -76,6 +76,16 @@ sealed interface ToolIntent {
 }
 
 /**
+ * Rich intent classification outcome supporting confidence scoring and ambiguity clarification.
+ */
+data class IntentClassificationResult(
+    val intent: ToolIntent,
+    val confidence: Float,
+    val alternatives: List<ToolIntent> = emptyList(),
+    val clarificationQuestion: String? = null
+)
+
+/**
  * Descriptive metadata for a registered assistant capability.
  */
 data class ToolMetadata(
@@ -104,3 +114,12 @@ data class PendingToolAction(
     val confirmationPrompt: String,
     val execute: () -> ToolResult
 )
+
+/**
+ * Validated preparation result for a single step inside [com.eve.assistant.tasks.TaskOrchestrator].
+ */
+sealed interface StepPreparation {
+    data class Immediate(val result: ToolResult) : StepPreparation
+    data class NeedsConfirmation(val pendingAction: PendingToolAction) : StepPreparation
+    data class Rejected(val reason: String) : StepPreparation
+}
