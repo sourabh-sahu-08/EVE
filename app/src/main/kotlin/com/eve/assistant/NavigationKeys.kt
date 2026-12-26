@@ -41,3 +41,6 @@ data object NotificationsKey : NavKey
 
 @Serializable
 data object MemoryManagementKey : NavKey
+
+@Serializable
+data object TasksKey : NavKey
