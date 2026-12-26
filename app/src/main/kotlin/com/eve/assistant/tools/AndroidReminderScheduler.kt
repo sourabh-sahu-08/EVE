@@ -17,7 +17,13 @@ import java.util.UUID
 
 data class ScheduledReminder(val id: String, val text: String, val atMillis: Long)
 
-class ReminderTool(private val scheduler: AndroidReminderScheduler) {
+interface ReminderSchedulerPort {
+    fun schedule(text: String, atMillis: Long): Pair<ScheduledReminder?, String>
+    fun cancelNext(): Boolean
+    fun rescheduleNext(newMillis: Long): Boolean
+}
+
+class ReminderTool(private val scheduler: ReminderSchedulerPort) {
     fun schedule(text: String, atMillis: Long): ToolResult {
         val (_, status) = scheduler.schedule(text, atMillis)
         return ToolResult(true, "schedule_reminder", status)
@@ -27,7 +33,7 @@ class ReminderTool(private val scheduler: AndroidReminderScheduler) {
 }
 
 /** Uses AlarmManager's inexact idle-capable API, never claims exact minute delivery. */
-class AndroidReminderScheduler(context: Context) {
+class AndroidReminderScheduler(context: Context) : ReminderSchedulerPort {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("eve_scheduled_reminders", Context.MODE_PRIVATE)
     fun all(): List<ScheduledReminder> = runCatching {
@@ -35,7 +41,7 @@ class AndroidReminderScheduler(context: Context) {
             val o = a.getJSONObject(i); ScheduledReminder(o.getString("id"), o.getString("text"), o.getLong("at"))
         }
     }.getOrDefault(emptyList())
-    fun schedule(text: String, atMillis: Long): Pair<ScheduledReminder?, String> {
+    override fun schedule(text: String, atMillis: Long): Pair<ScheduledReminder?, String> {
         if (text.isBlank() || atMillis <= System.currentTimeMillis()) return null to "Choose a reminder time in the future."
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(app, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             return null to "Notification permission is required before EVE can schedule a deliverable reminder."
@@ -44,13 +50,13 @@ class AndroidReminderScheduler(context: Context) {
         return item to "Reminder scheduled. Android may defer delivery while the device is idle."
     }
     fun cancel(id: String): Boolean { val old=all(); val existed=old.any { it.id==id }; save(old.filterNot { it.id==id }); cancelAlarm(id); return existed }
-    fun cancelNext(): Boolean = all().filter { it.atMillis > System.currentTimeMillis() }.minByOrNull { it.atMillis }?.let { cancel(it.id) } ?: false
+    override fun cancelNext(): Boolean = all().filter { it.atMillis > System.currentTimeMillis() }.minByOrNull { it.atMillis }?.let { cancel(it.id) } ?: false
     fun reschedule(id: String, atMillis: Long): Boolean {
         val item=all().firstOrNull { it.id==id } ?: return false
         if(atMillis<=System.currentTimeMillis()) return false
         val changed=item.copy(atMillis=atMillis); save(all().map { if(it.id==id) changed else it }); enqueue(changed); return true
     }
-    fun rescheduleNext(atMillis: Long): Boolean = all().filter { it.atMillis > System.currentTimeMillis() }.minByOrNull { it.atMillis }?.let { reschedule(it.id, atMillis) } ?: false
+    override fun rescheduleNext(atMillis: Long): Boolean = all().filter { it.atMillis > System.currentTimeMillis() }.minByOrNull { it.atMillis }?.let { reschedule(it.id, atMillis) } ?: false
     fun clearAll() {
         all().forEach { cancelAlarm(it.id) }
         prefs.edit { clear() }
