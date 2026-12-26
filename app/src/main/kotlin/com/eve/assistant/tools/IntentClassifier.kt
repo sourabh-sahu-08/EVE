@@ -62,29 +62,110 @@ class IntentClassifier {
             """^(.+?)\s+ko\s+(?:call|phone)\s+(?:karo|lagao)$""",
             RegexOption.IGNORE_CASE
         )
+
+        private val HINDI_SMS_CONTACT_REGEX = Regex(
+            """^(.+?)\s+ko\s+(?:message|sms|text)\s+(?:bhejo|karo|likho)$""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val HINDI_ALARM_REGEX = Regex(
+            """^(?:kal\s+|subah\s+|shaam\s+|raat\s+)*(\d{1,2})(?:[:.](\d{2}))?\s*baje\s+(?:ka\s+)?alarm\s+(?:laga\s*do|set\s*karo|lagao)$""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val POLITE_FILLER_PREFIXES = listOf(
+            "can you please ", "could you please ", "would you please ",
+            "can you ", "could you ", "would you ", "please ", "kindly ",
+            "zara ", "ek kaam karo "
+        )
     }
 
-    fun classify(rawInput: String, hasPendingConfirmation: Boolean = false): ToolIntent {
+    fun classifyWithConfidence(
+        rawInput: String,
+        hasPendingConfirmation: Boolean = false
+    ): IntentClassificationResult {
         val trimmed = rawInput.trim()
-        if (trimmed.isEmpty()) return ToolIntent.GeneralChat
+        if (trimmed.isEmpty()) {
+            return IntentClassificationResult(
+                intent = ToolIntent.GeneralChat,
+                confidence = 0.0f,
+                clarificationQuestion = "I didn't catch that. How can I help you?"
+            )
+        }
 
         val normalized = trimmed.lowercase()
             .replace(Regex("""[?!.,।]+$"""), "")
             .trim()
 
-        // 1. Confirmation follow-ups take priority when an action awaits confirmation
         if (hasPendingConfirmation) {
-            if (normalized in CONFIRM_PHRASES) return ToolIntent.ConfirmPendingAction
-            if (normalized in CANCEL_PHRASES) return ToolIntent.CancelPendingAction
+            if (normalized in CONFIRM_PHRASES) {
+                return IntentClassificationResult(ToolIntent.ConfirmPendingAction, 0.98f)
+            }
+            if (normalized in CANCEL_PHRASES) {
+                return IntentClassificationResult(ToolIntent.CancelPendingAction, 0.98f)
+            }
         }
 
-        val strippedOriginal = stripWakePrefixPreservingCase(trimmed)
-        val stripped = normalized
-            .removePrefix("hey eve, ")
-            .removePrefix("hey eve ")
-            .removePrefix("eve, ")
-            .removePrefix("eve ")
+        val strippedOriginalInitial = stripWakePrefixPreservingCase(trimmed)
+        val strippedOriginal = stripPoliteFillerPreservingCase(strippedOriginalInitial)
+        val stripped = strippedOriginal.lowercase()
+            .replace(Regex("""[?!.,।]+$"""), "")
             .trim()
+
+        // Ambiguous / underspecified utterances -> explicit clarification (low confidence)
+        ambiguityCheck(stripped)?.let { return it }
+
+        val resolved = classifyCore(strippedOriginal, stripped)
+        val confidence = if (resolved is ToolIntent.GeneralChat) 0.55f else 0.94f
+        return IntentClassificationResult(intent = resolved, confidence = confidence)
+    }
+
+    fun classify(rawInput: String, hasPendingConfirmation: Boolean = false): ToolIntent {
+        return classifyWithConfidence(rawInput, hasPendingConfirmation).intent
+    }
+
+    private fun ambiguityCheck(stripped: String): IntentClassificationResult? {
+        return when (stripped) {
+            "call", "dial", "phone", "call someone" -> IntentClassificationResult(
+                intent = ToolIntent.GeneralChat,
+                confidence = 0.42f,
+                clarificationQuestion = "Who would you like me to call?"
+            )
+            "message", "sms", "text", "send message", "send a message" -> IntentClassificationResult(
+                intent = ToolIntent.GeneralChat,
+                confidence = 0.42f,
+                clarificationQuestion = "Who should I prepare the message for?"
+            )
+            "open", "launch" -> IntentClassificationResult(
+                intent = ToolIntent.GeneralChat,
+                confidence = 0.42f,
+                clarificationQuestion = "Which app, website, or settings panel would you like me to open?"
+            )
+            "remind me", "set a reminder", "create a reminder" -> IntentClassificationResult(
+                intent = ToolIntent.GeneralChat,
+                confidence = 0.45f,
+                clarificationQuestion = "What would you like me to remind you about, and at what time?"
+            )
+            "do that", "do that again", "repeat that", "phir se karo",
+            "call him", "call her", "call them", "message him", "text her",
+            "open it", "open the second one", "call the second one", "call the first one" -> IntentClassificationResult(
+                intent = ToolIntent.GeneralChat,
+                confidence = 0.35f,
+                clarificationQuestion = "I don't have an active previous item in this session to refer to. Could you name the contact, app, or action explicitly?"
+            )
+            else -> if (Regex("""^(?:change|set|make|update)\s+(?:it|that)\s+to\s+.+$""").matches(stripped)) {
+                IntentClassificationResult(
+                    intent = ToolIntent.GeneralChat,
+                    confidence = 0.35f,
+                    clarificationQuestion = "Could you tell me whether you want to adjust an alarm, reminder, or volume setting?"
+                )
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun classifyCore(strippedOriginal: String, stripped: String): ToolIntent {
 
         // Call Management & In-Call Audio Controls
         if (stripped in setOf("answer call", "answer the call", "answer phone", "pick up", "pick up the phone", "accept call")) {
@@ -155,18 +236,24 @@ class IntentClassifier {
         }
 
         // Outgoing Calls ("call Rahul", "call 9876543210", "call my mother")
+        val hasCompoundConnector = Regex(
+            """\s+(?:and\s+then|then|after\s+that|followed\s+by|aur\s+phir|uske\s+baad)\s+""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(stripped)
         val callPrefixes = listOf("call ", "dial ", "phone ")
-        for (prefix in callPrefixes) {
-            if (stripped.startsWith(prefix)) {
-                val rawTarget = stripped.substring(prefix.length).trim()
-                val target = rawTarget.removePrefix("to ").trim()
-                if (target.isNotEmpty()) {
-                    val phoneDigitsClean = target.replace(Regex("""[\s\-()]"""), "")
-                    val isPureNumber = phoneDigitsClean.isNotEmpty() && phoneDigitsClean.all { it.isDigit() || it == '+' }
-                    if (isPureNumber && phoneDigitsClean.filter { it.isDigit() }.length >= 3) {
-                        return ToolIntent.CallNumber(phoneDigitsClean)
-                    } else if (target !in setOf("back", "off", "it", "me", "notes", "reminders")) {
-                        return ToolIntent.CallContact(target)
+        if (!hasCompoundConnector) {
+            for (prefix in callPrefixes) {
+                if (stripped.startsWith(prefix)) {
+                    val rawTarget = stripped.substring(prefix.length).trim()
+                    val target = rawTarget.removePrefix("to ").trim()
+                    if (target.isNotEmpty()) {
+                        val phoneDigitsClean = target.replace(Regex("""[\s\-()]"""), "")
+                        val isPureNumber = phoneDigitsClean.isNotEmpty() && phoneDigitsClean.all { it.isDigit() || it == '+' }
+                        if (isPureNumber && phoneDigitsClean.filter { it.isDigit() }.length >= 3) {
+                            return ToolIntent.CallNumber(phoneDigitsClean)
+                        } else if (target !in setOf("back", "off", "it", "me", "notes", "reminders")) {
+                            return ToolIntent.CallContact(target)
+                        }
                     }
                 }
             }
@@ -290,7 +377,19 @@ class IntentClassifier {
             return ToolIntent.ClearNotes
         }
 
-        // 4. Alarm scheduling
+        // 4. Alarm scheduling (English + Hinglish)
+        HINDI_ALARM_REGEX.matchEntire(stripped)?.let { match ->
+            val rawHour = match.groupValues[1].toIntOrNull()
+            val minute = match.groupValues[2].toIntOrNull() ?: 0
+            if (rawHour != null && rawHour in 0..23 && minute in 0..59) {
+                val isEvening = stripped.contains("shaam") || stripped.contains("raat")
+                val hour24 = when {
+                    isEvening && rawHour in 1..11 -> rawHour + 12
+                    else -> rawHour
+                }
+                return ToolIntent.SetAlarm(hour24 = hour24, minute = minute)
+            }
+        }
         ALARM_REGEX.find(stripped)?.let { match ->
             val rawHour = match.groupValues[1].toIntOrNull()
             val minute = match.groupValues[2].toIntOrNull() ?: 0
@@ -352,7 +451,11 @@ class IntentClassifier {
             return ToolIntent.ReadNotifications(appFilter = null, summarize = false)
         }
 
-        // SMS Assistance
+        // SMS Assistance (English + Hinglish)
+        HINDI_SMS_CONTACT_REGEX.matchEntire(strippedOriginal)?.let { m ->
+            val target = m.groupValues[1].trim()
+            if (target.isNotEmpty()) return ToolIntent.PrepareSms(target, "")
+        }
         Regex("""^send\s+(.+?)\s+(?:a\s+)?message\s+saying\s+(.+)$""", RegexOption.IGNORE_CASE)
             .matchEntire(strippedOriginal)?.let { m ->
                 val target = m.groupValues[1].trim()
@@ -466,6 +569,16 @@ class IntentClassifier {
             }
         }
         return input
+    }
+
+    private fun stripPoliteFillerPreservingCase(input: String): String {
+        var current = input
+        for (p in POLITE_FILLER_PREFIXES) {
+            if (current.startsWith(p, ignoreCase = true)) {
+                current = current.substring(p.length).trim()
+            }
+        }
+        return current
     }
 
     private fun isTimeOrDateQuery(q: String): Boolean {
