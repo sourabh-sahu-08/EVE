@@ -65,14 +65,20 @@ class SettingsViewModel(
                         WakeWordState.STARTING,
                         WakeWordState.DETECTED,
                         WakeWordState.PAUSED -> true
-                        WakeWordState.ERROR -> false
+                        WakeWordState.ERROR,
+                        WakeWordState.UNAVAILABLE -> false
                         WakeWordState.IDLE -> {
                             appContext?.let { WakeWordSettings(it).isAlwaysOnEnabled } ?: current.isWakeWordEnabled
                         }
                     }
                     current.copy(
                         wakeWordState = state,
-                        isWakeWordEnabled = enabled
+                        isWakeWordEnabled = enabled,
+                        wakeWordError = if (state == WakeWordState.UNAVAILABLE) {
+                            WakeWordManager.unavailableReason.value ?: current.wakeWordError
+                        } else {
+                            current.wakeWordError
+                        }
                     )
                 }
             }
@@ -80,15 +86,23 @@ class SettingsViewModel(
 
         WakeWordManager.events
             .onEach { event ->
-                if (event is WakeWordEvent.Error) {
-                    _uiState.update {
+                when (event) {
+                    is WakeWordEvent.Error -> _uiState.update {
                         it.copy(
                             wakeWordError = event.message,
                             isWakeWordEnabled = false
                         )
                     }
-                } else if (event is WakeWordEvent.Started) {
-                    _uiState.update { it.copy(wakeWordError = null) }
+                    is WakeWordEvent.Unavailable -> _uiState.update {
+                        it.copy(
+                            wakeWordError = event.reason,
+                            isWakeWordEnabled = false
+                        )
+                    }
+                    is WakeWordEvent.Started -> _uiState.update {
+                        it.copy(wakeWordError = null)
+                    }
+                    else -> Unit
                 }
             }
             .launchIn(viewModelScope)
@@ -109,13 +123,15 @@ class SettingsViewModel(
             applyPrefsToTts(sharedStore.preferences.value)
         }
         refreshPermissions(ctx)
+        WakeWordManager.refreshAvailability(ctx)
         val settings = WakeWordSettings(ctx)
         val backend = BackendConnectionSettings(ctx)
         semanticMemory = SharedPreferencesSemanticMemoryStore(ctx)
         _uiState.update {
             it.copy(
-                isWakeWordEnabled = settings.isAlwaysOnEnabled,
+                isWakeWordEnabled = settings.isAlwaysOnEnabled && WakeWordManager.state.value != WakeWordState.UNAVAILABLE,
                 wakeWordState = WakeWordManager.state.value,
+                wakeWordError = WakeWordManager.unavailableReason.value ?: it.wakeWordError,
                 backendUrl = backend.baseUrl,
                 backendKey = backend.apiKey,
                 memories = semanticMemory?.all().orEmpty()
@@ -156,11 +172,32 @@ class SettingsViewModel(
     fun setMemoryDraft(value: String) { _uiState.update { it.copy(memoryDraft = value) } }
     fun editMemory(id: String) { semanticMemory?.all()?.firstOrNull { it.id == id }?.let { m -> _uiState.update { it.copy(memoryDraft = m.text, editingMemoryId = id) } } }
     fun saveMemory() {
-        val text = _uiState.value.memoryDraft.trim(); if (text.isBlank()) return
+        val text = _uiState.value.memoryDraft.trim()
+        if (text.isBlank()) return
+        if (com.eve.assistant.data.local.SensitiveMemoryGuard.isSensitive(text)) {
+            _uiState.update {
+                it.copy(
+                    privacyStatusMessage = "Passwords, API keys, tokens, and financial numbers cannot be stored in personal memory."
+                )
+            }
+            return
+        }
         val store = semanticMemory ?: return
         val id = _uiState.value.editingMemoryId
-        if (id == null) store.save(text) else store.edit(id, text)
-        _uiState.update { it.copy(memoryDraft = "", editingMemoryId = null, memories = store.all()) }
+        val result = runCatching {
+            if (id == null) store.save(text) else store.edit(id, text)
+            store.all()
+        }
+        result.fold(
+            onSuccess = { items ->
+                _uiState.update { it.copy(memoryDraft = "", editingMemoryId = null, memories = items) }
+            },
+            onFailure = { err ->
+                _uiState.update {
+                    it.copy(privacyStatusMessage = err.localizedMessage ?: "Unable to save memory securely.")
+                }
+            }
+        )
     }
     fun deleteMemory(id: String) { semanticMemory?.let { it.delete(id); _uiState.update { s -> s.copy(memories = it.all(), editingMemoryId = null, memoryDraft = "") } } }
     fun clearMemories() { semanticMemory?.let { it.clear(); _uiState.update { s -> s.copy(memories = emptyList(), editingMemoryId = null, memoryDraft = "") } } }
@@ -289,6 +326,29 @@ class SettingsViewModel(
         _uiState.update { it.copy(wakeWordError = null) }
     }
 
+    fun recheckWakeWordAvailability() {
+        val ctx = appContext ?: return
+        when (val result = WakeWordManager.recheckAvailability(ctx)) {
+            is com.eve.assistant.wakeword.WakeWordValidationResult.Valid -> {
+                _uiState.update {
+                    it.copy(
+                        wakeWordState = WakeWordState.IDLE,
+                        wakeWordError = null
+                    )
+                }
+            }
+            is com.eve.assistant.wakeword.WakeWordValidationResult.Invalid -> {
+                _uiState.update {
+                    it.copy(
+                        isWakeWordEnabled = false,
+                        wakeWordState = WakeWordState.UNAVAILABLE,
+                        wakeWordError = result.reason
+                    )
+                }
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
 
     fun setHapticFeedbackEnabled(enabled: Boolean) {
@@ -368,6 +428,7 @@ class SettingsViewModel(
             SharedPreferencesNotesStore(ctx).clear()
             SharedPreferencesSemanticMemoryStore(ctx).clear()
             AndroidReminderScheduler(ctx).clearAll()
+            com.eve.assistant.tasks.TaskOrchestratorProvider.resetAll(ctx)
             BackendConnectionSettings(ctx).apply {
                 baseUrl = "http://127.0.0.1:3000"
                 apiKey = ""
