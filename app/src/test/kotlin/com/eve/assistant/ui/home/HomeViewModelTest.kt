@@ -7,6 +7,9 @@ import com.eve.assistant.data.model.AssistantResult
 import com.eve.assistant.data.model.FallbackStep
 import com.eve.assistant.data.model.InteractResponse
 import com.eve.assistant.data.model.TokenUsage
+import com.eve.assistant.wakeword.WakeWordEvent
+import com.eve.assistant.wakeword.WakeWordManager
+import com.eve.assistant.wakeword.WakeWordState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
@@ -381,5 +384,40 @@ class HomeViewModelTest {
         assertEquals(EveState.IDLE, state.eveState)
         assertEquals(ConnectionStatus.CONNECTED, state.connectionStatus)
         assertNull(state.errorMessage)
+    }
+
+    @Test
+    fun startVoiceInteraction_preventsDuplicateListeningSessions() = runTest {
+        viewModel.startVoiceInteraction()
+        assertTrue(fakeSpeechEngine.startListeningCalled)
+        fakeSpeechEngine.startListeningCalled = false
+
+        // Second trigger while already LISTENING must be ignored (no duplicate mic session)
+        viewModel.startVoiceInteraction()
+        assertFalse(fakeSpeechEngine.startListeningCalled)
+    }
+
+    @Test
+    fun manualVoiceInteraction_succeedsWhenWakeWordUnavailable() = runTest {
+        try {
+            WakeWordManager.emitEvent(
+                WakeWordEvent.Unavailable("Incompatible wake-word ONNX model")
+            )
+            assertEquals(WakeWordState.UNAVAILABLE, WakeWordManager.state.value)
+
+            // Manual mic interaction stays completely functional despite UNAVAILABLE wake-word
+            viewModel.onMicClicked(hasPermission = true, onRequestPermission = {})
+            assertTrue(fakeSpeechEngine.startListeningCalled)
+            assertEquals(EveState.LISTENING, viewModel.uiState.value.eveState)
+
+            fakeSpeechEngine.emitEvent(SpeechEvent.FinalResult("hello eve"))
+            advanceUntilIdle()
+
+            assertNotNull(viewModel.uiState.value.lastEveResponse)
+            assertNotNull(fakeTtsEngine.lastSpokenText)
+            assertEquals(WakeWordState.UNAVAILABLE, WakeWordManager.state.value)
+        } finally {
+            WakeWordManager.resetForTesting()
+        }
     }
 }
