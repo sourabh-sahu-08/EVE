@@ -86,6 +86,7 @@ fun SettingsScreen(
     onNavigateToSmsAssistance: () -> Unit = {},
     onNavigateToNotifications: () -> Unit = {},
     onNavigateToMemoryManagement: () -> Unit = {},
+    onNavigateToTasks: () -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: SettingsViewModel
 ) {
@@ -280,6 +281,13 @@ fun SettingsScreen(
                 onClick = onNavigateToNotifications
             )
 
+            NavigationLinkCard(
+                icon = EveIcons.Speed,
+                title = "Task Orchestration Dashboard",
+                subtitle = "Multi-step plans, pending confirmations, failed steps & history",
+                onClick = onNavigateToTasks
+            )
+
             Spacer(modifier = Modifier.height(4.dp))
 
             // Section 2: Always-On Listening (Phase 4)
@@ -296,11 +304,17 @@ fun SettingsScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    val isWakeWordUnavailable = uiState.wakeWordState == WakeWordState.UNAVAILABLE
                     SettingToggleRow(
                         icon = EveIcons.Mic,
                         title = "Wake Phrase \"Hey Eve\"",
-                        description = "On-device listening while backgrounded or screen locked",
+                        description = if (isWakeWordUnavailable) {
+                            "Unavailable on this build — tap Mic on Home for manual voice input"
+                        } else {
+                            "On-device listening while backgrounded or screen locked"
+                        },
                         checked = uiState.isWakeWordEnabled,
+                        enabled = !isWakeWordUnavailable,
                         onCheckedChange = { enabled ->
                             if (enabled) {
                                 requestEnableWakeWord()
@@ -311,12 +325,13 @@ fun SettingsScreen(
                     )
 
                     val (statusText, statusColor) = when (uiState.wakeWordState) {
-                        WakeWordState.IDLE      -> "Disabled" to TextTertiary
-                        WakeWordState.STARTING  -> "Starting…" to ElectricCyan
-                        WakeWordState.LISTENING -> "Listening for \"Hey Eve\"" to StateSuccess
-                        WakeWordState.DETECTED  -> "Wake word detected!" to ElectricCyan
-                        WakeWordState.PAUSED    -> "Paused (mic in use)" to TextSecondary
-                        WakeWordState.ERROR     -> "Error" to StateError
+                        WakeWordState.IDLE        -> "Disabled" to TextTertiary
+                        WakeWordState.STARTING    -> "Starting…" to ElectricCyan
+                        WakeWordState.LISTENING   -> "Listening for \"Hey Eve\"" to StateSuccess
+                        WakeWordState.DETECTED    -> "Wake word detected!" to ElectricCyan
+                        WakeWordState.PAUSED      -> "Paused (mic in use)" to TextSecondary
+                        WakeWordState.ERROR       -> "Error" to StateError
+                        WakeWordState.UNAVAILABLE -> "Unavailable (Use Manual Mic)" to StateError
                     }
 
                     DiagnosticRow(
@@ -349,7 +364,8 @@ fun SettingsScreen(
                     )
 
                     if (uiState.wakeWordState != WakeWordState.IDLE &&
-                        uiState.wakeWordState != WakeWordState.ERROR
+                        uiState.wakeWordState != WakeWordState.ERROR &&
+                        uiState.wakeWordState != WakeWordState.UNAVAILABLE
                     ) {
                         Button(
                             onClick = { viewModel.setWakeWordEnabled(false) },
@@ -365,6 +381,22 @@ fun SettingsScreen(
                                 text = "Stop Always-On Listening",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    if (uiState.wakeWordState == WakeWordState.UNAVAILABLE) {
+                        OutlinedButton(
+                            onClick = { viewModel.recheckWakeWordAvailability() },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, StateError.copy(alpha = 0.5f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = StateError)
+                        ) {
+                            Text(
+                                text = "Re-check Wake-Word Model Assets",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
                             )
                         }
                     }
@@ -523,6 +555,7 @@ private fun SettingToggleRow(
     title: String,
     description: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
@@ -540,7 +573,7 @@ private fun SettingToggleRow(
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                color = TextPrimary,
+                color = if (enabled) TextPrimary else TextSecondary,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium
             )
@@ -554,6 +587,7 @@ private fun SettingToggleRow(
 
         Switch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = SpaceBlack,
