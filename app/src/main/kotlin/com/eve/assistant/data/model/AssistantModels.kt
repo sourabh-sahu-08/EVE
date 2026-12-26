@@ -36,6 +36,7 @@ data class InteractResponse(
     val fallbackHistory: List<FallbackStep>,
     val tokens: TokenUsage,
     val action: StructuredAction? = null,
+    val planSteps: List<StructuredAction> = emptyList(),
     val conversationSummary: String? = null
 )
 
