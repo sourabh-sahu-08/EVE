@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.NoiseSuppressor
 import android.util.Log
 import kotlin.math.sqrt
 
@@ -23,11 +24,13 @@ private const val CHUNK_SAMPLES = 512
  * opens its recognition session.
  */
 class WakeWordAudioCapture(
+    private val enableNoiseSuppressor: Boolean = true,
     private val onAudioChunk: (samples: FloatArray, rms: Float) -> Unit,
 ) {
 
     @Volatile private var isRunning = false
     private var audioRecord: AudioRecord? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
     private var captureThread: Thread? = null
 
     private val minBufferSize = AudioRecord.getMinBufferSize(
@@ -56,6 +59,15 @@ class WakeWordAudioCapture(
         }
 
         audioRecord = record
+        if (enableNoiseSuppressor) {
+            runCatching {
+                if (NoiseSuppressor.isAvailable()) {
+                    noiseSuppressor = NoiseSuppressor.create(record.audioSessionId)?.apply {
+                        enabled = true
+                    }
+                }
+            }
+        }
         isRunning = true
         record.startRecording()
 
@@ -102,6 +114,8 @@ class WakeWordAudioCapture(
                 Thread.currentThread().interrupt()
             }
         }
+        runCatching { noiseSuppressor?.release() }
+        noiseSuppressor = null
         audioRecord?.apply {
             try { stop() } catch (_: Exception) {}
             try { release() } catch (_: Exception) {}
