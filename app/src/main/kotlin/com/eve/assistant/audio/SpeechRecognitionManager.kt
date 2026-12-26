@@ -76,7 +76,9 @@ class SpeechRecognitionManager(private val context: Context) : SpeechEngine {
                 val targetLanguage = languageTag ?: Locale.getDefault().toLanguageTag()
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, targetLanguage)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, targetLanguage)
-                putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, targetLanguage)
+                if (!languageTag.isNullOrBlank()) {
+                    putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true)
+                }
             }
 
             try {
@@ -175,6 +177,9 @@ class SpeechRecognitionManager(private val context: Context) : SpeechEngine {
 
             override fun onError(error: Int) {
                 isSessionActive = false
+                if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                    runCatching { speechRecognizer?.cancel() }
+                }
                 _status.value = RecognitionStatus.ERROR
                 _audioRms.value = 0f
                 val errorMessage = resolveErrorMessage(error)
