@@ -19,6 +19,8 @@ import com.eve.assistant.ui.settings.SettingsScreen
 import com.eve.assistant.ui.settings.SettingsViewModel
 import com.eve.assistant.ui.settings.VoiceSettingsScreen
 import com.eve.assistant.ui.sms.SmsAssistanceScreen
+import com.eve.assistant.ui.tasks.TasksScreen
+import com.eve.assistant.ui.tasks.TasksViewModel
 import com.eve.assistant.ui.usage.UsageScreen
 
 /**
@@ -38,6 +40,7 @@ fun MainNavigation() {
                 HomeScreen(
                     onNavigateToHistory = { backStack.add(HistoryKey) },
                     onNavigateToSettings = { backStack.add(SettingsKey) },
+                    onNavigateToTasks = { backStack.add(TasksKey) },
                     viewModel = homeViewModel
                 )
             }
@@ -58,6 +61,7 @@ fun MainNavigation() {
                     onNavigateToSmsAssistance = { backStack.add(SmsAssistanceKey()) },
                     onNavigateToNotifications = { backStack.add(NotificationsKey) },
                     onNavigateToMemoryManagement = { backStack.add(MemoryManagementKey) },
+                    onNavigateToTasks = { backStack.add(TasksKey) },
                     viewModel = settingsViewModel
                 )
             }
@@ -113,6 +117,13 @@ fun MainNavigation() {
                 MemoryManagementScreen(
                     onNavigateBack = { backStack.removeLastOrNull() },
                     viewModel = memoryViewModel
+                )
+            }
+            entry<TasksKey> {
+                val tasksViewModel: TasksViewModel = viewModel()
+                TasksScreen(
+                    onNavigateBack = { backStack.removeLastOrNull() },
+                    viewModel = tasksViewModel
                 )
             }
         }
