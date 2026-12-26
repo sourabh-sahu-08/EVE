@@ -10,6 +10,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import com.eve.assistant.ui.theme.EVETheme
+import com.eve.assistant.wakeword.WakeWordCrashGuard
 import com.eve.assistant.wakeword.WakeWordManager
 import com.eve.assistant.wakeword.WakeWordSettings
 import com.eve.assistant.wakeword.WakeWordState
@@ -40,12 +41,16 @@ class MainActivity : ComponentActivity() {
   }
 
   private fun handleAutoStartWakeWord(intent: Intent?) {
+    WakeWordManager.refreshAvailability(this)
     val autoStart = intent?.getBooleanExtra("auto_start_wake_word", false) == true
     val settings = WakeWordSettings(this)
-    if (autoStart || (settings.isAlwaysOnEnabled && WakeWordManager.state.value == WakeWordState.IDLE)) {
-      if (settings.isAlwaysOnEnabled) {
-        WakeWordManager.startListening(this)
-      }
+    val state = WakeWordManager.state.value
+    if (settings.isAlwaysOnEnabled &&
+        !WakeWordCrashGuard.isUnavailable(this) &&
+        (state == WakeWordState.IDLE || state == WakeWordState.ERROR) &&
+        (autoStart || state == WakeWordState.IDLE)
+    ) {
+      WakeWordManager.startListening(this)
     }
   }
 }
