@@ -1,16 +1,18 @@
 package com.eve.assistant.wakeword
 
+import android.app.Application
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.os.Binder
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 
 private const val TAG = "WakeWordService"
 private const val WAKE_LOCK_TAG = "EVE:WakeWordWakeLock"
@@ -20,12 +22,13 @@ private const val WAKE_LOCK_TAG = "EVE:WakeWordWakeLock"
  * keyword spotter continuously while the user has "Always-On Listening" enabled.
  *
  * Key design constraints:
- * - Declared with foregroundServiceType="microphone" (Android 10+ / Android 15).
+ * - Isolated in `android:process=":wakeword"` so native ONNX/C++ aborts (`SIGABRT`)
+ *   cannot crash the main EVE UI or manual speech recognition pipeline.
+ * - Preflight validates ONNX assets + runs [WakeWordCrashGuard] before JNI init.
+ * - Never enters a restart loop on model/native failure (uses `START_NOT_STICKY` + persists unavailable).
+ * - Declared with `foregroundServiceType="microphone"` (Android 10+ / Android 15).
  * - Must be started from explicit foreground user interaction (Android 15 restriction).
  * - Stops and releases AudioRecord completely BEFORE emitting WakeWordEvent.Detected.
- * - Reuses the native KeywordSpotter engine across pause/resume cycles (no leak).
- * - Acquires a CPU-only PARTIAL_WAKE_LOCK so inference runs with screen locked.
- * - Does NOT auto-start from BOOT_COMPLETED (Android 15 prohibits it).
  */
 class WakeWordService : Service() {
 
@@ -34,14 +37,39 @@ class WakeWordService : Service() {
         const val ACTION_PAUSE  = "com.eve.assistant.wakeword.ACTION_PAUSE"
         const val ACTION_RESUME = "com.eve.assistant.wakeword.ACTION_RESUME"
 
-        private val _events = MutableSharedFlow<WakeWordEvent>(extraBufferCapacity = 16)
-        val events = _events.asSharedFlow()
+        const val ACTION_WAKEWORD_IPC_EVENT = "com.eve.assistant.wakeword.IPC_EVENT"
+        const val EXTRA_EVENT_TYPE          = "event_type"
+        const val EXTRA_MESSAGE             = "message"
+        const val EXTRA_RMS                 = "rms"
+        const val EXTRA_SENSITIVITY_SCORE   = "sensitivity_score"
+        const val EXTRA_NOISE_SUPPRESSION   = "noise_suppression"
+
+        const val EVENT_STARTED     = "STARTED"
+        const val EVENT_STOPPED     = "STOPPED"
+        const val EVENT_DETECTED    = "DETECTED"
+        const val EVENT_MIC_LEVEL   = "MIC_LEVEL"
+        const val EVENT_ERROR       = "ERROR"
+        const val EVENT_UNAVAILABLE = "UNAVAILABLE"
+
+        val events: SharedFlow<WakeWordEvent> get() = WakeWordManager.events
 
         internal fun emitEvent(event: WakeWordEvent) {
-            _events.tryEmit(event)
+            WakeWordManager.emitEvent(event)
+        }
+
+        private fun isIsolatedWakeWordProcess(): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val proc = runCatching { Application.getProcessName() }.getOrNull().orEmpty()
+                return proc.endsWith(":wakeword")
+            }
+            val cmdline = runCatching {
+                java.io.File("/proc/self/cmdline").readText().trim('\u0000', ' ', '\n')
+            }.getOrNull().orEmpty()
+            return cmdline.endsWith(":wakeword")
         }
     }
 
+    private val binder = Binder()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var audioCapture: WakeWordAudioCapture? = null
     private var engine: WakeWordEngine? = null
@@ -50,17 +78,32 @@ class WakeWordService : Service() {
 
     @Volatile private var isForegroundStarted = false
     @Volatile private var isPaused = false
+    @Volatile private var firstChunkSucceeded = false
+    @Volatile private var lastMicBroadcastMs = 0L
+    @Volatile private var configuredSensitivityScore: Float? = null
+    @Volatile private var configuredNoiseSuppression: Boolean? = null
 
     override fun onCreate() {
         super.onCreate()
         notifManager = WakeWordNotificationManager(this)
-        Log.d(TAG, "Service created")
+        Log.d(TAG, "Service created (isolatedProcess=${isIsolatedWakeWordProcess()})")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent != null) {
+            if (intent.hasExtra(EXTRA_SENSITIVITY_SCORE)) {
+                configuredSensitivityScore = intent.getFloatExtra(EXTRA_SENSITIVITY_SCORE, 1.5f)
+            }
+            if (intent.hasExtra(EXTRA_NOISE_SUPPRESSION)) {
+                configuredNoiseSuppression = intent.getBooleanExtra(EXTRA_NOISE_SUPPRESSION, true)
+            }
+        }
+
         when (intent?.action) {
             ACTION_STOP -> {
                 WakeWordSettings(this).isAlwaysOnEnabled = false
+                WakeWordCrashGuard.clearAttemptMarker(this)
+                stopForegroundCompat()
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -77,9 +120,22 @@ class WakeWordService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                if (WakeWordCrashGuard.isUnavailable(this)) {
+                    failAndStopUnavailable(
+                        WakeWordCrashGuard.getUnavailableReason(this)
+                            ?: "Wake-word engine unavailable"
+                    )
+                    return START_NOT_STICKY
+                }
                 resumeCapture()
                 return START_STICKY
             }
+        }
+
+        // Check persistent crash / validation unavailability BEFORE entering active listening
+        WakeWordCrashGuard.checkAndLatchUnresolvedCrash(this)?.let { crashReason ->
+            failAndStopUnavailable(crashReason)
+            return START_NOT_STICKY
         }
 
         // Normal start — promote to foreground and begin listening
@@ -89,22 +145,17 @@ class WakeWordService : Service() {
         }
         isForegroundStarted = true
         acquireWakeLock()
-        startListening()
-        return START_STICKY
+        return if (startListening()) START_STICKY else START_NOT_STICKY
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        WakeWordCrashGuard.clearAttemptMarker(this)
         stopCaptureAndEngine()
         isForegroundStarted = false
-        try {
-            if (wakeLock?.isHeld == true) {
-                wakeLock?.release()
-            }
-        } catch (_: Exception) {}
-        wakeLock = null
+        releaseWakeLock()
         Log.d(TAG, "Service destroyed")
         super.onDestroy()
     }
@@ -124,13 +175,25 @@ class WakeWordService : Service() {
             true
         } catch (e: SecurityException) {
             Log.e(TAG, "Missing permission for microphone foreground service", e)
-            _events.tryEmit(WakeWordEvent.Error("Microphone permission denied for background listening"))
+            dispatchEvent(WakeWordEvent.Error("Microphone permission denied for background listening"))
             false
         } catch (e: Exception) {
             Log.e(TAG, "Unable to enter foreground: ${e.message}", e)
-            _events.tryEmit(WakeWordEvent.Error("Unable to start foreground service: ${e.message}"))
+            dispatchEvent(WakeWordEvent.Error("Unable to start foreground service: ${e.message}"))
             false
         }
+    }
+
+    private fun stopForegroundCompat() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        }
+        isForegroundStarted = false
     }
 
     private fun acquireWakeLock() {
@@ -138,92 +201,190 @@ class WakeWordService : Service() {
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
             setReferenceCounted(false)
-            // This service is explicitly user-enabled and owns a continuous listener.
-            // A one-hour timeout silently stopped protecting locked-screen inference
-            // while leaving the foreground service and notification active.
             acquire()
         }
     }
 
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Exception) {}
+        wakeLock = null
+    }
+
     private fun ensureEngineInitialized(): WakeWordEngine? {
         engine?.let { return it }
-        val settings = WakeWordSettings(this)
-        val eng = OfflineWakeWordEngine(sensitivityScore = settings.sensitivityScore)
+
+        if (!WakeWordCrashGuard.beginNativeExecution(this)) {
+            val reason = WakeWordCrashGuard.getUnavailableReason(this)
+                ?: "Wake-word engine disabled due to prior native abort."
+            failAndStopUnavailable(reason)
+            return null
+        }
+
+        val sensitivity = configuredSensitivityScore ?: WakeWordSettings(this).sensitivityScore
+        val eng = OfflineWakeWordEngine(sensitivityScore = sensitivity)
         return try {
             eng.initialize(this)
             engine = eng
             eng
-        } catch (e: Exception) {
-            Log.e(TAG, "Engine init failed: ${e.message}", e)
-            _events.tryEmit(WakeWordEvent.Error("Wake word engine failed to load: ${e.message}"))
-            stopSelf()
+        } catch (t: Throwable) {
+            Log.e(TAG, "Engine init failed safely without process abort: ${t.message}", t)
+            runCatching { eng.release() }
+            WakeWordCrashGuard.clearAttemptMarker(this)
+            val reason = t.message?.takeIf { it.isNotBlank() }
+                ?: "Wake-word engine failed to initialize"
+            failAndStopUnavailable(reason)
             null
         }
     }
 
-    private fun startListening() {
-        if (audioCapture != null) return
+    private fun startListening(): Boolean {
+        if (audioCapture != null) return true
         isPaused = false
+        firstChunkSucceeded = false
 
-        val eng = ensureEngineInitialized() ?: return
-        val capture = WakeWordAudioCapture { samples, rms ->
+        val eng = ensureEngineInitialized() ?: return false
+        val useNs = configuredNoiseSuppression ?: runCatching {
+            com.eve.assistant.data.local.AssistantPreferencesManager.get(this)
+                .preferences.value.isNoiseSuppressionEnabled
+        }.getOrDefault(true)
+
+        val capture = WakeWordAudioCapture(
+            enableNoiseSuppressor = useNs
+        ) { samples, rms ->
             if (isPaused) return@WakeWordAudioCapture
-            _events.tryEmit(WakeWordEvent.MicLevelChanged(rms))
-            val confidence = eng.processAudioChunk(samples)
-            if (confidence >= 1.0f) {
+
+            val now = System.currentTimeMillis()
+            if (now - lastMicBroadcastMs >= 100L) {
+                lastMicBroadcastMs = now
+                dispatchEvent(WakeWordEvent.MicLevelChanged(rms))
+            }
+
+            try {
+                val confidence = eng.processAudioChunk(samples)
+                if (!firstChunkSucceeded) {
+                    firstChunkSucceeded = true
+                    WakeWordCrashGuard.clearAttemptMarker(this)
+                }
+                if (confidence >= 1.0f) {
+                    isPaused = true
+                    audioCapture?.requestStop()
+                    mainHandler.post {
+                        pauseCapture()
+                        Log.i(TAG, "Hey Eve detected & AudioRecord released -> handing off to SpeechRecognizer")
+                        dispatchEvent(WakeWordEvent.Detected)
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Native wake-word decode error — shutting down pipeline safely", t)
                 isPaused = true
-                // Immediately signal capture thread to stop looping
                 audioCapture?.requestStop()
-                // Release AudioRecord cleanly on mainHandler BEFORE emitting Detected event
                 mainHandler.post {
-                    pauseCapture()
-                    Log.i(TAG, "Hey Eve detected & AudioRecord released -> handing off to SpeechRecognizer")
-                    _events.tryEmit(WakeWordEvent.Detected)
+                    failAndStopUnavailable(
+                        "Wake-word decoder failed cleanly (${t.message ?: "unexpected error"}). Tap Mic for voice control."
+                    )
                 }
             }
         }
 
-        try {
+        return try {
             capture.start()
             audioCapture = capture
-            _events.tryEmit(WakeWordEvent.Started)
+            dispatchEvent(WakeWordEvent.Started)
             Log.i(TAG, "Listening for 'Hey Eve'")
+            true
         } catch (se: SecurityException) {
             Log.e(TAG, "RECORD_AUDIO permission denied", se)
-            _events.tryEmit(WakeWordEvent.Error("Microphone permission denied"))
+            WakeWordCrashGuard.clearAttemptMarker(this)
+            dispatchEvent(WakeWordEvent.Error("Microphone permission denied"))
+            stopForegroundCompat()
             stopSelf()
+            false
         } catch (e: Exception) {
             Log.e(TAG, "AudioRecord start failed: ${e.message}", e)
-            _events.tryEmit(WakeWordEvent.Error("Microphone unavailable: ${e.message}"))
+            WakeWordCrashGuard.clearAttemptMarker(this)
+            dispatchEvent(WakeWordEvent.Error("Microphone unavailable: ${e.message}"))
+            stopForegroundCompat()
             stopSelf()
+            false
         }
+    }
+
+    private fun failAndStopUnavailable(reason: String) {
+        WakeWordSettings(this).isAlwaysOnEnabled = false
+        WakeWordCrashGuard.markUnavailable(this, reason)
+        isPaused = true
+        runCatching { audioCapture?.stop() }
+        audioCapture = null
+        runCatching { engine?.release() }
+        engine = null
+        releaseWakeLock()
+        dispatchEvent(WakeWordEvent.Unavailable(reason))
+        stopForegroundCompat()
+        stopSelf()
     }
 
     private fun pauseCapture() {
         isPaused = true
         audioCapture?.stop()
         audioCapture = null
+        WakeWordCrashGuard.clearAttemptMarker(this)
         Log.d(TAG, "Capture paused — mic released")
     }
 
     private fun resumeCapture() {
         if (!WakeWordSettings(this).isAlwaysOnEnabled) {
             Log.d(TAG, "Always-on disabled — ignoring resume and stopping")
+            stopForegroundCompat()
             stopSelf()
             return
         }
         Log.d(TAG, "Resuming wake word capture")
         acquireWakeLock()
         engine?.reset()
-        startListening()
+        if (!startListening()) {
+            stopSelf()
+        }
     }
 
     private fun stopCaptureAndEngine() {
         isPaused = true
-        audioCapture?.stop()
+        runCatching { audioCapture?.stop() }
         audioCapture = null
-        engine?.release()
+        runCatching { engine?.release() }
         engine = null
-        _events.tryEmit(WakeWordEvent.Stopped)
+        dispatchEvent(WakeWordEvent.Stopped)
+    }
+
+    private fun dispatchEvent(event: WakeWordEvent) {
+        if (isIsolatedWakeWordProcess()) {
+            val intent = Intent(ACTION_WAKEWORD_IPC_EVENT).apply {
+                setPackage(packageName)
+                when (event) {
+                    is WakeWordEvent.Started -> putExtra(EXTRA_EVENT_TYPE, EVENT_STARTED)
+                    is WakeWordEvent.Stopped -> putExtra(EXTRA_EVENT_TYPE, EVENT_STOPPED)
+                    is WakeWordEvent.Detected -> putExtra(EXTRA_EVENT_TYPE, EVENT_DETECTED)
+                    is WakeWordEvent.MicLevelChanged -> {
+                        putExtra(EXTRA_EVENT_TYPE, EVENT_MIC_LEVEL)
+                        putExtra(EXTRA_RMS, event.rms)
+                    }
+                    is WakeWordEvent.Error -> {
+                        putExtra(EXTRA_EVENT_TYPE, EVENT_ERROR)
+                        putExtra(EXTRA_MESSAGE, event.message)
+                    }
+                    is WakeWordEvent.Unavailable -> {
+                        putExtra(EXTRA_EVENT_TYPE, EVENT_UNAVAILABLE)
+                        putExtra(EXTRA_MESSAGE, event.reason)
+                    }
+                }
+            }
+            runCatching { sendBroadcast(intent) }
+                .onFailure { Log.w(TAG, "Failed to send wake-word IPC broadcast: ${it.message}") }
+        } else {
+            WakeWordManager.emitEvent(event)
+        }
     }
 }
