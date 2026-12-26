@@ -431,6 +431,7 @@ class SqliteMemoryRecordStorage(context: Context) :
 
     override fun clearAll() {
         writableDatabase.delete(TABLE_MEMORIES, null, null)
+        runCatching { writableDatabase.execSQL("VACUUM") }
     }
 
     companion object {
@@ -459,17 +460,9 @@ class SharedPreferencesSemanticMemoryStore(context: Context) : SemanticMemorySto
     @Synchronized
     private fun migrateLegacyIfNeeded(target: EncryptedSemanticMemoryStore) {
         val raw = legacyPrefs.getString("items", null) ?: return
-        runCatching {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
-                val text = obj.optString("text", "").trim()
-                if (text.isNotEmpty() && !SensitiveMemoryGuard.isSensitive(text)) {
-                    target.saveStructured(text = text)
-                }
-            }
+        if (migrateLegacyJsonToStore(raw, target)) {
+            legacyPrefs.edit { remove("items") }
         }
-        legacyPrefs.edit { remove("items") }
     }
 
     override fun all(): List<SemanticMemory> = delegate.all()
@@ -502,4 +495,32 @@ class SharedPreferencesSemanticMemoryStore(context: Context) : SemanticMemorySto
     override fun relevant(query: String, limit: Int): List<SemanticMemory> = delegate.relevant(query, limit)
     override fun exportText(): String = delegate.exportText()
     override fun hasKeyError(): Boolean = delegate.hasKeyError()
+}
+
+/**
+ * Safely migrates legacy plaintext JSON memory items into [target] without duplicates.
+ * Returns true only if every non-empty non-sensitive legacy item was encrypted and persisted,
+ * so legacy data is never deleted on parse or Keystore failure.
+ */
+internal fun migrateLegacyJsonToStore(rawJson: String?, target: SemanticMemoryStore): Boolean {
+    if (rawJson.isNullOrBlank()) return false
+    return runCatching {
+        val arr = JSONArray(rawJson)
+        val existingTexts = target.all().map { it.text }.toMutableSet()
+        for (i in 0 until arr.length()) {
+            val text = when (val entry = arr.opt(i)) {
+                is org.json.JSONObject -> entry.optString("text", "")
+                is String -> entry
+                else -> ""
+            }.trim()
+            if (text.isNotEmpty() && !SensitiveMemoryGuard.isSensitive(text) && existingTexts.add(text)) {
+                target.saveStructured(
+                    text = text,
+                    sourceConversationRef = "legacy_migration",
+                    isUserApproved = true
+                )
+            }
+        }
+        true
+    }.getOrDefault(false)
 }
