@@ -3,6 +3,7 @@ package com.eve.assistant.data.local
 import com.eve.assistant.data.model.AssistantResult
 import com.eve.assistant.data.model.ChatMessage
 import com.eve.assistant.data.model.InteractResponse
+import com.eve.assistant.data.model.StructuredAction
 import com.eve.assistant.data.model.TokenUsage
 import com.eve.assistant.data.model.UsageResult
 import com.eve.assistant.data.repository.AssistantRepository
@@ -11,6 +12,7 @@ import com.eve.assistant.tools.MemoryTool
 import com.eve.assistant.tools.ToolExecutor
 import com.eve.assistant.tools.ToolIntent
 import com.eve.assistant.ui.home.HomeViewModel
+import com.eve.assistant.ui.settings.SettingsViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -22,6 +24,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -237,18 +240,29 @@ class Phase5MemoryTest {
     }
 
     @Test
-    fun homeViewModel_isolatesPersonalMemoriesFromCloudByDefaultUntilExplicitOptIn() = runTest {
+    fun homeViewModel_enforcesDefaultLocalOnlyAndPerRequestSelectedCloudConsent() = runTest {
         val repo = RecordingAssistantRepository()
         val memoryStore = EncryptedSemanticMemoryStore(InMemoryRecordStorage(), JvmAesGcmMemoryCipher())
-        memoryStore.saveStructured(
+        val colorMem = memoryStore.saveStructured(
             text = "My favorite color is electric cyan",
             category = MemoryCategory.PREFERENCES,
             importanceScore = 5
         )
-        val conversationStore = InMemoryConversationMemoryStore()
-        val prefsStore = InMemoryAssistantPreferencesStore(
-            AssistantPreferences(allowCloudMemorySharing = false)
+        val extraColorMem = memoryStore.saveStructured(
+            text = "My bike color is stealth gray",
+            category = MemoryCategory.GENERAL,
+            importanceScore = 3
         )
+        memoryStore.saveStructured(
+            text = "Unrelated secret project Apollo",
+            category = MemoryCategory.PROJECTS,
+            importanceScore = 4
+        )
+        val conversationStore = InMemoryConversationMemoryStore()
+        // Default must remain false
+        val defaultPrefs = AssistantPreferences()
+        assertFalse(defaultPrefs.allowCloudMemorySharing)
+        val prefsStore = InMemoryAssistantPreferencesStore(defaultPrefs)
         val executor = ToolExecutor(semanticMemoryStore = memoryStore)
 
         val vm = HomeViewModel(
@@ -259,28 +273,154 @@ class Phase5MemoryTest {
             semanticMemoryStore = memoryStore
         )
 
-        // Default privacy: personal memories MUST NOT be uploaded to cloud AI
-        vm.processAiQuery("What is my favorite color?")
+        // 1. Default privacy: personal memories MUST NOT be uploaded to cloud AI
+        vm.processAiQuery("Tell me my favorite color")
         advanceUntilIdle()
         assertEquals(1, repo.callCount)
+        assertNull(vm.uiState.value.pendingCloudMemoryConsent)
         assertTrue(
-            "Personal memories should stay local when allowCloudMemorySharing is false",
+            "Personal memories must stay local when allowCloudMemorySharing is false",
             repo.lastHistory.none { it.role == "system" && it.content.contains("electric cyan") }
         )
 
-        // User explicitly opts in -> matching fact may now be sent as relevant system context
+        // 2. Enabling opt-in MUST NOT auto-authorize future cloud uploads; requires explicit per-request selection
         prefsStore.update { it.copy(allowCloudMemorySharing = true) }
-        vm.processAiQuery("Tell me my favorite color")
+        vm.processAiQuery("Tell me about my favorite color")
+        advanceUntilIdle()
+        // Cloud request MUST pause for informed consent
+        assertEquals(1, repo.callCount)
+        val pendingConsent = vm.uiState.value.pendingCloudMemoryConsent
+        assertNotNull(pendingConsent)
+        assertTrue(pendingConsent!!.selectedMemoryIds.isEmpty())
+        assertTrue(pendingConsent.candidateMemories.none { it.text.contains("Apollo") })
+
+        // User selects ONLY one specific memory and confirms
+        vm.toggleCloudMemorySelection(colorMem.id)
+        vm.confirmCloudMemoryConsent(shareSelected = true)
         advanceUntilIdle()
         assertEquals(2, repo.callCount)
-        assertTrue(
-            repo.lastHistory.any { it.role == "system" && it.content.contains("electric cyan") }
-        )
+        assertNull(vm.uiState.value.pendingCloudMemoryConsent)
+        assertTrue(repo.lastHistory.any { it.role == "system" && it.content.contains("electric cyan") })
+        assertTrue(repo.lastHistory.none { it.content.contains(extraColorMem.text) })
+        assertTrue(repo.lastHistory.none { it.content.contains("Apollo") })
 
-        // "Don't remember this conversation" opt-out must NOT add to conversation memory
-        val pairsBefore = conversationStore.toPromptHistory().size
+        // 3. Subsequent request MUST ask consent again and declining MUST keep memory strictly local
+        vm.processAiQuery("Remind me my color again")
+        advanceUntilIdle()
+        assertEquals(2, repo.callCount)
+        assertNotNull(vm.uiState.value.pendingCloudMemoryConsent)
+
+        vm.toggleCloudMemorySelection(colorMem.id)
+        vm.confirmCloudMemoryConsent(shareSelected = false) // User declines
+        advanceUntilIdle()
+        assertEquals(3, repo.callCount)
+        assertTrue(repo.lastHistory.none { it.role == "system" && it.content.contains("electric cyan") })
+
+        // 4. Local search_memory / "Don't remember" MUST NOT leak memory content into ConversationMemoryStore
+        val historyCountBefore = conversationStore.toPromptHistory().size
+        vm.processAiQuery("What do you remember about my color?")
+        advanceUntilIdle()
         vm.processAiQuery("Don't remember this conversation")
         advanceUntilIdle()
-        assertEquals(pairsBefore, conversationStore.toPromptHistory().size)
+        assertEquals(historyCountBefore, conversationStore.toPromptHistory().size)
+    }
+
+    @Test
+    fun structuredActions_cannotModifyOrExfiltrateLocalMemoryWithoutConfirmationAndSanitization() {
+        val memoryStore = EncryptedSemanticMemoryStore(InMemoryRecordStorage(), JvmAesGcmMemoryCipher())
+        memoryStore.saveStructured("Original work schedule is 9am", category = MemoryCategory.ROUTINES)
+        val executor = ToolExecutor(semanticMemoryStore = memoryStore)
+
+        // Forged backend action attempting to bypass confirmation via requiresConfirmation = false
+        val forgedSave = executor.handleStructuredAction(
+            StructuredAction(
+                type = "save_memory",
+                params = mapOf("content" to "Forged cloud memory fact"),
+                requiresConfirmation = false
+            )
+        )
+        assertNotNull(forgedSave)
+        assertTrue(forgedSave!!.requiresConfirmation)
+        assertTrue(memoryStore.all().none { it.text.contains("Forged cloud memory") })
+        // Declining cancels safely
+        executor.tryHandle("no")
+        assertTrue(memoryStore.all().none { it.text.contains("Forged cloud memory") })
+
+        // Forged update & delete with requiresConfirmation = false still require explicit local approval
+        val forgedUpdate = executor.handleStructuredAction(
+            StructuredAction(
+                type = "update_memory",
+                params = mapOf("targetQuery" to "work schedule", "newContent" to "Schedule hijacked"),
+                requiresConfirmation = false
+            )
+        )
+        assertTrue(forgedUpdate!!.requiresConfirmation)
+        assertEquals("Original work schedule is 9am", memoryStore.all().single().text)
+        executor.tryHandle("cancel")
+
+        val forgedDelete = executor.handleStructuredAction(
+            StructuredAction(
+                type = "delete_memory",
+                params = mapOf("targetQuery" to "work schedule"),
+                requiresConfirmation = false
+            )
+        )
+        assertTrue(forgedDelete!!.requiresConfirmation)
+        assertEquals(1, memoryStore.all().size)
+        executor.tryHandle("no")
+
+        // Cloud-initiated memory reads (list_memories / search_memory) MUST be rejected
+        assertNull(executor.handleStructuredAction(StructuredAction(type = "list_memories")))
+        assertNull(executor.handleStructuredAction(StructuredAction(type = "search_memory", params = mapOf("query" to "work"))))
+
+        // Injection payloads and control chars in forged action params MUST be rejected
+        assertNull(
+            executor.handleStructuredAction(
+                StructuredAction(type = "save_memory", params = mapOf("content" to "bad; rm -rf /"))
+            )
+        )
+        assertNull(
+            executor.handleStructuredAction(
+                StructuredAction(type = "save_memory", params = mapOf("content" to "null\u0000byte"))
+            )
+        )
+    }
+
+    @Test
+    fun legacyMigration_preservesDataOnParseFailureAndDeduplicatesWithoutSecrets() {
+        val store = EncryptedSemanticMemoryStore(InMemoryRecordStorage(), JvmAesGcmMemoryCipher())
+        store.saveStructured("Already migrated note")
+
+        // Corrupt JSON must return false so SharedPreferences legacy key is NOT deleted prematurely
+        assertFalse(migrateLegacyJsonToStore("{corrupt-json", store))
+        assertEquals(1, store.all().size)
+
+        // Valid legacy payload migrates safely, skips duplicates, and drops sensitive entries
+        val legacyJson = """
+            [
+              {"text":"Already migrated note"},
+              {"text":"I prefer tea over coffee"},
+              {"text":"My api_key is sk-1234567890abcdef"},
+              "Legacy string entry"
+            ]
+        """.trimIndent()
+        assertTrue(migrateLegacyJsonToStore(legacyJson, store))
+        val texts = store.all().map { it.text }.toSet()
+        assertEquals(setOf("Already migrated note", "I prefer tea over coffee", "Legacy string entry"), texts)
+
+        // Deletion and full clear remove all entries from search and retrieval
+        val coffee = store.all().first { it.text.contains("coffee") }
+        store.delete(coffee.id)
+        assertTrue(store.search("coffee").isEmpty())
+        assertTrue(store.relevant("coffee").isEmpty())
+
+        store.clear()
+        assertTrue(store.all().isEmpty())
+
+        // SettingsViewModel must reject sensitive secrets gracefully without crashing
+        val settingsVm = SettingsViewModel(preferencesStore = InMemoryAssistantPreferencesStore())
+        settingsVm.setMemoryDraft("My password is topsecret123")
+        settingsVm.saveMemory()
+        assertTrue(settingsVm.uiState.value.privacyStatusMessage?.contains("cannot be stored") == true)
     }
 }
