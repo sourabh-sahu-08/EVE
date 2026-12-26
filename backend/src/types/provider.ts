@@ -70,6 +70,7 @@ export interface AIResponse {
   fallbackHistory: FallbackStep[];
   timestamp: string;
   action?: StructuredAction;
+  planSteps?: StructuredAction[];
   conversationSummary?: string;
 }
 
