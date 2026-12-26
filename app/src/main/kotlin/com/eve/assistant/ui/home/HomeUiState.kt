@@ -1,5 +1,17 @@
 package com.eve.assistant.ui.home
 
+import com.eve.assistant.data.local.SemanticMemory
+import com.eve.assistant.tasks.TaskPlan
+
+/**
+ * Per-request informed consent payload before sharing selected memories with a cloud AI provider.
+ */
+data class CloudMemoryConsentRequest(
+    val query: String,
+    val candidateMemories: List<SemanticMemory>,
+    val selectedMemoryIds: Set<String> = emptySet()
+)
+
 /**
  * Explicit operational state of the EVE voice assistant interface.
  */
@@ -44,5 +56,7 @@ data class HomeUiState(
     val activeModel: String? = null,
     val providerLatencyMs: Long? = null,
     val fallbackCount: Int = 0,
-    val isHapticFeedbackEnabled: Boolean = true
+    val isHapticFeedbackEnabled: Boolean = true,
+    val pendingCloudMemoryConsent: CloudMemoryConsentRequest? = null,
+    val activeTaskPlan: TaskPlan? = null
 )
