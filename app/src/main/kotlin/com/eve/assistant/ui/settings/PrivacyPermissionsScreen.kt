@@ -86,6 +86,7 @@ fun PrivacyPermissionsScreen(
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     var showConfirmResetDialog by remember { mutableStateOf(false) }
+    var showConfirmExportDialog by remember { mutableStateOf(false) }
     var exportFeedback by remember { mutableStateOf<String?>(null) }
     var refreshTick by remember { mutableIntStateOf(0) }
 
@@ -351,12 +352,7 @@ fun PrivacyPermissionsScreen(
             )
 
             OutlinedButton(
-                onClick = {
-                    val exported = viewModel.exportAllLocalData()
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("EVE Local Data Export", exported))
-                    exportFeedback = "Copied local memories, notes, reminders, and history to clipboard."
-                },
+                onClick = { showConfirmExportDialog = true },
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.5f)),
@@ -391,6 +387,36 @@ fun PrivacyPermissionsScreen(
                     color = StateSuccess,
                     fontSize = 12.sp,
                     lineHeight = 16.sp
+                )
+            }
+
+            if (showConfirmExportDialog) {
+                AlertDialog(
+                    onDismissRequest = { showConfirmExportDialog = false },
+                    title = { Text("Export unencrypted plaintext data?") },
+                    text = {
+                        Text(
+                            "Exported data (memories, notes, reminders, and history) is placed on the system clipboard as unencrypted plaintext and is controlled by you."
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                showConfirmExportDialog = false
+                                val exported = viewModel.exportAllLocalData()
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("EVE Local Data Export", exported))
+                                exportFeedback = "Copied plaintext local memories, notes, reminders, and history to clipboard."
+                            }
+                        ) {
+                            Text("Copy Plaintext")
+                        }
+                    },
+                    dismissButton = {
+                        OutlinedButton(onClick = { showConfirmExportDialog = false }) {
+                            Text("Cancel")
+                        }
+                    }
                 )
             }
 
