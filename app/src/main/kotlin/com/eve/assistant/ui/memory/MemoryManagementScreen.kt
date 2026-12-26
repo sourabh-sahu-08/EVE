@@ -103,6 +103,7 @@ fun MemoryManagementScreen(
     var editingMemory by remember { mutableStateOf<SemanticMemory?>(null) }
     var pendingDeleteMemory by remember { mutableStateOf<SemanticMemory?>(null) }
     var showClearAllConfirm by remember { mutableStateOf(false) }
+    var pendingPlaintextExportMode by remember { mutableStateOf<String?>(null) }
 
     val exportFileLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain")
@@ -245,7 +246,7 @@ fun MemoryManagementScreen(
                                     )
                                     Text(
                                         text = if (uiState.allowCloudSharing) {
-                                            "Opted in: up to 3 matching memories may be sent as context."
+                                            "Enabled: EVE asks explicit per-request consent showing which specific memories you choose to share."
                                         } else {
                                             "Off by default: memories stay strictly local on-device."
                                         },
@@ -289,7 +290,7 @@ fun MemoryManagementScreen(
                             }
                             OutlinedButton(
                                 onClick = {
-                                    exportFileLauncher.launch("eve-memories.txt")
+                                    pendingPlaintextExportMode = "file"
                                 },
                                 enabled = uiState.allMemories.isNotEmpty(),
                                 border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.5f))
@@ -304,12 +305,7 @@ fun MemoryManagementScreen(
                         ) {
                             OutlinedButton(
                                 onClick = {
-                                    val text = viewModel.buildExportText()
-                                    if (text.isNotBlank()) {
-                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        cm.setPrimaryClip(ClipData.newPlainText("EVE personal memories", text))
-                                        Toast.makeText(context, "Memories copied to clipboard.", Toast.LENGTH_SHORT).show()
-                                    }
+                                    pendingPlaintextExportMode = "clipboard"
                                 },
                                 enabled = uiState.allMemories.isNotEmpty(),
                                 modifier = Modifier.weight(1f)
@@ -440,6 +436,42 @@ fun MemoryManagementScreen(
                 }
             }
         }
+    }
+
+    pendingPlaintextExportMode?.let { mode ->
+        AlertDialog(
+            onDismissRequest = { pendingPlaintextExportMode = null },
+            title = { Text("Export unencrypted plaintext?") },
+            text = {
+                Text(
+                    "Exported text files and clipboard copies are NOT encrypted by Android Keystore. Once exported, the file or clipboard content is controlled by you—only share or save it in a trusted location."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingPlaintextExportMode = null
+                        if (mode == "file") {
+                            exportFileLauncher.launch("eve-memories.txt")
+                        } else {
+                            val text = viewModel.buildExportText()
+                            if (text.isNotBlank()) {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("EVE personal memories", text))
+                                Toast.makeText(context, "Plaintext memories copied to clipboard.", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (mode == "file") "Choose File" else "Copy Plaintext")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPlaintextExportMode = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 
     if (showEditorDialog) {
