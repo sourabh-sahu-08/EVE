@@ -61,6 +61,7 @@ export class AIOrchestrator {
       ...rawResponse,
       text: parsed.cleanText,
       action: parsed.action,
+      planSteps: parsed.planSteps,
       conversationSummary: managed.summary
     };
   }
