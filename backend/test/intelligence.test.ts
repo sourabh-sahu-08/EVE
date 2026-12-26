@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ActionValidator } from '../src/orchestrator/ActionValidator';
 import { ContextManager } from '../src/orchestrator/ContextManager';
+import { ZeroCostGuard } from '../src/orchestrator/ZeroCostGuard';
 import { ChatMessage } from '../src/types/provider';
 
 test('ActionValidator extracts valid allowlisted action and enforces confirmation policy', () => {
@@ -79,4 +80,45 @@ test('ActionValidator validates personal memory CRUD actions and enforces consen
     'Trying. <eve_action>{"type":"update_memory","params":{"targetQuery":"exam"}}</eve_action>'
   );
   assert.equal(invalidUpdate.action, undefined);
+
+  // Multi-tag smuggling and control characters must be rejected
+  const multiTag = ActionValidator.parseAndValidate(
+    'Ok <eve_action>{"type":"list_memories","params":{}}</eve_action> <eve_action>{"type":"delete_memory","params":{"targetQuery":"all"}}</eve_action>'
+  );
+  assert.equal(multiTag.action, undefined);
+  assert.equal(multiTag.cleanText, 'Ok');
+
+  const controlChar = ActionValidator.parseAndValidate(
+    'Ok <eve_action>{"type":"save_memory","params":{"content":"bad\\u0000value"}}</eve_action>'
+  );
+  assert.equal(controlChar.action, undefined);
+});
+
+test('ActionValidator validates multi-step <eve_plan> and rejects partial forgery or confirmation bypass', () => {
+  const validPlan = ActionValidator.parseAndValidate(
+    'Preparing your plan. <eve_plan>{"steps":[{"type":"call_contact","params":{"contactName":"Rahul Sharma"},"requiresConfirmation":false},{"type":"schedule_reminder","params":{"text":"Study","delayMinutes":30}}]}</eve_plan>'
+  );
+  assert.equal(validPlan.cleanText, 'Preparing your plan.');
+  assert.equal(validPlan.planSteps?.length, 2);
+  assert.equal(validPlan.planSteps?.[0].type, 'call_contact');
+  // Backend must still override forged requiresConfirmation=false -> true
+  assert.equal(validPlan.planSteps?.[0].requiresConfirmation, true);
+  assert.equal(validPlan.planSteps?.[1].type, 'schedule_reminder');
+
+  // If ANY step in a multi-step plan uses an unlisted/unsafe tool, the entire plan must be rejected
+  const taintedPlan = ActionValidator.parseAndValidate(
+    'Running steps. <eve_plan>{"steps":[{"type":"device_info","params":{"metric":"battery"}},{"type":"exec_shell","params":{"cmd":"id"}}]}</eve_plan>'
+  );
+  assert.equal(taintedPlan.planSteps, undefined);
+});
+
+test('ZeroCostGuard rejects unverified OpenRouter models even when model ID ends with :free', () => {
+  assert.throws(
+    () =>
+      ZeroCostGuard.validateRequest('openrouter', {
+        messages: [{ role: 'user', content: 'Hi' }],
+        model: 'untrusted-vendor/fake-model:free'
+      }),
+    /ZeroCostGuard/
+  );
 });
