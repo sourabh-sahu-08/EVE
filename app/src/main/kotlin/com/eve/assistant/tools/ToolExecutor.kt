@@ -125,53 +125,52 @@ class ToolExecutor(
      * strictly through [ToolRegistry] permission and confirmation gates. Never bypasses allowlists.
      */
     fun handleStructuredAction(action: StructuredAction): ToolResult? {
-        val type = action.type.lowercase()
-        if (ToolRegistry.capabilities.none { it.id == type } &&
-            type !in setOf("device_info", "save_note", "list_notes", "save_memory", "device_storage")
-        ) {
+        val type = action.type.trim().lowercase()
+        // Reject raw control chars or dangerous metacharacters on every parameter defensively
+        if (action.params.values.any { isUnsafeActionParam(it) }) {
             return null
         }
 
         val intent: ToolIntent? = when (type) {
-            "call_contact" -> action.params["contactName"]?.takeIf { it.isNotBlank() }?.let { ToolIntent.CallContact(it) }
-            "call_number" -> action.params["phoneNumber"]?.takeIf { it.isNotBlank() }?.let { ToolIntent.CallNumber(it) }
-            "search_contact" -> action.params["contactName"]?.takeIf { it.isNotBlank() }?.let { ToolIntent.SearchContact(it) }
+            "call_contact" -> action.params["contactName"]?.trim()?.takeIf { it.isNotBlank() }?.let { ToolIntent.CallContact(it) }
+            "call_number" -> action.params["phoneNumber"]?.trim()?.takeIf { it.isNotBlank() }?.let { ToolIntent.CallNumber(it) }
+            "search_contact" -> action.params["contactName"]?.trim()?.takeIf { it.isNotBlank() }?.let { ToolIntent.SearchContact(it) }
             "redial_call" -> ToolIntent.RedialLastCall
-            "open_app" -> action.params["appName"]?.takeIf { it.isNotBlank() }?.let { ToolIntent.OpenApp(it) }
+            "open_app" -> action.params["appName"]?.trim()?.takeIf { it.isNotBlank() }?.let { ToolIntent.OpenApp(it) }
             "open_settings" -> {
                 val target = runCatching {
-                    SettingsTarget.valueOf((action.params["target"] ?: "MAIN").uppercase())
+                    SettingsTarget.valueOf((action.params["target"] ?: "MAIN").trim().uppercase())
                 }.getOrDefault(SettingsTarget.MAIN)
                 ToolIntent.OpenSettings(target)
             }
-            "open_website" -> action.params["url"]?.takeIf { it.startsWith("http") }?.let { url ->
-                ToolIntent.OpenWebsite(url = url, displayName = url.removePrefix("https://").removePrefix("http://"))
+            "open_website" -> action.params["url"]?.trim()?.takeIf { it.startsWith("https://") }?.let { url ->
+                ToolIntent.OpenWebsite(url = url, displayName = url.removePrefix("https://"))
             }
             "set_alarm" -> {
                 val h = action.params["hour24"]?.toIntOrNull()
                 val m = action.params["minute"]?.toIntOrNull()
-                val label = action.params["label"]?.takeIf { it.isNotBlank() } ?: "EVE Alarm"
+                val label = action.params["label"]?.trim()?.takeIf { it.isNotBlank() } ?: "EVE Alarm"
                 if (h != null && h in 0..23 && m != null && m in 0..59) ToolIntent.SetAlarm(h, m, label) else null
             }
             "schedule_reminder" -> {
-                val text = action.params["text"]?.takeIf { it.isNotBlank() }
+                val text = action.params["text"]?.trim()?.takeIf { it.isNotBlank() }
                 val delayMin = action.params["delayMinutes"]?.toLongOrNull()
                 if (text != null && delayMin != null && delayMin in 1..10080) {
                     ToolIntent.ScheduleReminder(text, System.currentTimeMillis() + delayMin * 60_000L)
                 } else null
             }
-            "save_note" -> action.params["content"]?.takeIf { it.isNotBlank() }?.let { ToolIntent.SaveNote(it) }
-            "save_memory" -> action.params["content"]?.takeIf { it.isNotBlank() }?.let { ToolIntent.SaveMemory(it) }
-            "search_memory" -> action.params["query"]?.takeIf { it.isNotBlank() }?.let { ToolIntent.SearchMemory(it) }
+            "save_note" -> action.params["content"]?.trim()?.takeIf { it.isNotBlank() }?.let { ToolIntent.SaveNote(it) }
+            // All personal-memory mutations must enter the local confirmation flow via MemoryTool;
+            // cloud-initiated reads (search_memory / list_memories) are rejected to preserve isolation.
+            "save_memory" -> action.params["content"]?.trim()?.takeIf { it.isNotBlank() }?.let { ToolIntent.SaveMemory(it) }
             "update_memory" -> {
-                val target = action.params["targetQuery"]?.takeIf { it.isNotBlank() }
-                val newContent = action.params["newContent"]?.takeIf { it.isNotBlank() }
+                val target = action.params["targetQuery"]?.trim()?.takeIf { it.isNotBlank() }
+                val newContent = action.params["newContent"]?.trim()?.takeIf { it.isNotBlank() }
                 if (target != null && newContent != null) ToolIntent.UpdateMemory(target, newContent) else null
             }
-            "delete_memory" -> action.params["targetQuery"]?.takeIf { it.isNotBlank() }?.let { ToolIntent.DeleteMemory(it) }
-            "list_memories" -> ToolIntent.ListMemories
+            "delete_memory" -> action.params["targetQuery"]?.trim()?.takeIf { it.isNotBlank() }?.let { ToolIntent.DeleteMemory(it) }
             "list_notes" -> ToolIntent.ListNotes
-            "device_info" -> when (action.params["metric"]?.lowercase()) {
+            "device_info" -> when (action.params["metric"]?.trim()?.lowercase()) {
                 "time" -> ToolIntent.GetTimeDate
                 "battery" -> ToolIntent.GetBatteryStatus
                 "connectivity" -> ToolIntent.GetConnectivityStatus
@@ -185,6 +184,165 @@ class ToolExecutor(
         val result = executeIntent(safeIntent)
         contextTracker.observeQuery(safeIntent, result)
         return result
+    }
+
+    /**
+     * Prepares a single typed task step strictly through [ToolRegistry] allowlists,
+     * Android permission checks, injection filters, and mandatory confirmation policies.
+     * External `requiresConfirmation=false` flags are ignored completely.
+     */
+    fun prepareTaskStep(
+        actionType: String,
+        params: Map<String, String>,
+        forceConfirmation: Boolean = false
+    ): StepPreparation {
+        val normalized = actionType.trim().lowercase()
+        if (params.values.any { isUnsafeActionParam(it) }) {
+            return StepPreparation.Rejected("Step parameters failed security validation.")
+        }
+
+        val intent = buildValidatedIntent(normalized, params)
+            ?: return StepPreparation.Rejected("Action \"$normalized\" is not permitted or is missing required parameters.")
+
+        val capabilityId = capabilityId(intent)
+            ?: return StepPreparation.Rejected("Action \"$normalized\" is not registered in ToolRegistry.")
+        val capability = ToolRegistry.capabilities.firstOrNull { it.id == capabilityId }
+            ?: return StepPreparation.Rejected("Capability \"$capabilityId\" is not registered in ToolRegistry.")
+
+        if (capability.requiredPermissions.any { !permissionGranted(it) }) {
+            val missingMsg = if (capability.id in setOf("schedule_reminder", "reschedule_reminder")) {
+                "Notification permission is required to schedule reminders."
+            } else {
+                "Required Android permission (${capability.requiredPermissions.joinToString()}) is not granted."
+            }
+            return StepPreparation.Rejected(missingMsg)
+        }
+
+        if (intent is ToolIntent.SaveMemory && SensitiveMemoryGuard.isSensitive(intent.content)) {
+            return StepPreparation.Rejected("Passwords, API keys, tokens, and financial details cannot be saved to memory.")
+        }
+        if (intent is ToolIntent.UpdateMemory && SensitiveMemoryGuard.isSensitive(intent.newContent)) {
+            return StepPreparation.Rejected("Passwords, API keys, tokens, and financial details cannot be saved to memory.")
+        }
+
+        val mustConfirm = capability.requiresConfirmation || forceConfirmation
+        val pendingOrImmediate = buildPendingActionForIntent(intent)
+        return if (pendingOrImmediate != null) {
+            if (mustConfirm) {
+                StepPreparation.NeedsConfirmation(pendingOrImmediate)
+            } else {
+                StepPreparation.Immediate(pendingOrImmediate.execute())
+            }
+        } else if (mustConfirm) {
+            StepPreparation.NeedsConfirmation(
+                PendingToolAction(
+                    toolId = capabilityId,
+                    confirmationPrompt = "Should I execute $capabilityId?",
+                    execute = {
+                        executeIntent(intent)
+                            ?: ToolResult(false, capabilityId, "On-device tool \"$capabilityId\" is unavailable.")
+                    }
+                )
+            )
+        } else {
+            val immediate = executeIntent(intent)
+                ?: return StepPreparation.Rejected("On-device tool \"$capabilityId\" is unavailable in the current context.")
+            if (immediate.requiresConfirmation) {
+                StepPreparation.Rejected(immediate.spokenResponse)
+            } else {
+                StepPreparation.Immediate(immediate)
+            }
+        }
+    }
+
+    private fun buildValidatedIntent(type: String, params: Map<String, String>): ToolIntent? = when (type) {
+        "device_time_date" -> ToolIntent.GetTimeDate
+        "device_battery" -> ToolIntent.GetBatteryStatus
+        "device_connectivity" -> ToolIntent.GetConnectivityStatus
+        "device_storage" -> ToolIntent.GetStorageInfo
+        "device_info" -> when (params["metric"]?.trim()?.lowercase()) {
+            "time" -> ToolIntent.GetTimeDate
+            "battery" -> ToolIntent.GetBatteryStatus
+            "connectivity" -> ToolIntent.GetConnectivityStatus
+            "storage" -> ToolIntent.GetStorageInfo
+            else -> ToolIntent.GetDeviceInfo
+        }
+        "flashlight_control" -> ToolIntent.SetFlashlight(params["enabled"]?.equals("false", ignoreCase = true) != true)
+        "volume_control" -> {
+            val stream = runCatching {
+                VolumeStream.valueOf((params["stream"] ?: "MEDIA").trim().uppercase())
+            }.getOrDefault(VolumeStream.MEDIA)
+            val pct = params["percent"]?.toIntOrNull()
+            if (pct != null && pct in 0..100) ToolIntent.SetVolumePercent(stream, pct) else ToolIntent.ReadVolume(stream)
+        }
+        "call_contact" -> params["contactName"]?.trim()?.takeIf { it.isNotBlank() }?.let { ToolIntent.CallContact(it) }
+        "call_number" -> params["phoneNumber"]?.trim()?.takeIf { it.isNotBlank() }?.let { ToolIntent.CallNumber(it) }
+        "search_contact" -> params["contactName"]?.trim()?.takeIf { it.isNotBlank() }?.let { ToolIntent.SearchContact(it) }
+        "redial_call" -> ToolIntent.RedialLastCall
+        "prepare_sms" -> params["contactQuery"]?.trim()?.takeIf { it.isNotBlank() }?.let { target ->
+            ToolIntent.PrepareSms(target, params["messageBody"]?.trim().orEmpty())
+        }
+        "open_app" -> params["appName"]?.trim()?.takeIf { it.isNotBlank() }?.let { ToolIntent.OpenApp(it) }
+        "open_settings" -> {
+            val target = runCatching {
+                SettingsTarget.valueOf((params["target"] ?: "MAIN").trim().uppercase())
+            }.getOrDefault(SettingsTarget.MAIN)
+            ToolIntent.OpenSettings(target)
+        }
+        "open_website" -> params["url"]?.trim()?.takeIf { it.startsWith("https://") }?.let { url ->
+            ToolIntent.OpenWebsite(url = url, displayName = url.removePrefix("https://"))
+        }
+        "set_alarm" -> {
+            val h = params["hour24"]?.toIntOrNull()
+            val m = params["minute"]?.toIntOrNull()
+            val label = params["label"]?.trim()?.takeIf { it.isNotBlank() } ?: "EVE Alarm"
+            if (h != null && h in 0..23 && m != null && m in 0..59) ToolIntent.SetAlarm(h, m, label) else null
+        }
+        "schedule_reminder" -> {
+            val text = params["text"]?.trim()?.takeIf { it.isNotBlank() }
+            val atMillis = params["atMillis"]?.toLongOrNull()
+            val delayMin = params["delayMinutes"]?.toLongOrNull()
+            when {
+                text != null && atMillis != null -> ToolIntent.ScheduleReminder(text, atMillis)
+                text != null && delayMin != null && delayMin in 1..10080 ->
+                    ToolIntent.ScheduleReminder(text, System.currentTimeMillis() + delayMin * 60_000L)
+                else -> null
+            }
+        }
+        "save_note" -> params["content"]?.trim()?.takeIf { it.isNotBlank() }?.let { ToolIntent.SaveNote(it) }
+        "list_notes" -> ToolIntent.ListNotes
+        "save_memory" -> params["content"]?.trim()?.takeIf { it.isNotBlank() }?.let { ToolIntent.SaveMemory(it) }
+        "retrieve_local_memory", "search_memory" -> params["query"]?.trim()?.takeIf { it.isNotBlank() }?.let { ToolIntent.SearchMemory(it) }
+        "update_memory" -> {
+            val target = params["targetQuery"]?.trim()?.takeIf { it.isNotBlank() }
+            val newContent = params["newContent"]?.trim()?.takeIf { it.isNotBlank() }
+            if (target != null && newContent != null) ToolIntent.UpdateMemory(target, newContent) else null
+        }
+        "delete_memory" -> params["targetQuery"]?.trim()?.takeIf { it.isNotBlank() }?.let { ToolIntent.DeleteMemory(it) }
+        "list_memories" -> ToolIntent.ListMemories
+        else -> null
+    }
+
+    private fun buildPendingActionForIntent(intent: ToolIntent): PendingToolAction? = when (intent) {
+        is ToolIntent.PrepareSms -> smsTool?.prepareSms(intent.contactQuery, intent.messageBody)
+        is ToolIntent.SaveMemory -> memoryTool?.prepareSaveMemory(intent.content)
+        is ToolIntent.UpdateMemory -> memoryTool?.prepareUpdateMemory(intent.targetQuery, intent.newContent)
+        is ToolIntent.DeleteMemory -> memoryTool?.prepareDeleteMemory(intent.targetQuery)
+        is ToolIntent.OpenApp -> deviceActionTool?.prepareOpenApp(intent.appName)
+        is ToolIntent.SetAlarm -> deviceActionTool?.prepareSetAlarm(intent.hour24, intent.minute, intent.label)
+        is ToolIntent.OpenWebsite -> deviceActionTool?.prepareOpenWebsite(intent.url, intent.displayName)
+        is ToolIntent.OpenSettings -> deviceActionTool?.prepareOpenSettings(intent.target)
+        is ToolIntent.ShareText -> deviceActionTool?.prepareShareText(intent.content)
+        is ToolIntent.CallContact -> callTool?.prepareCallContact(intent.contactName)
+        is ToolIntent.CallNumber -> callTool?.prepareCallNumber(intent.phoneNumber)
+        ToolIntent.RedialLastCall -> callTool?.prepareRedial()
+        else -> null
+    }
+
+    fun isUnsafeActionParam(value: String): Boolean {
+        if (value.length > 300) return true
+        if (value.any { it.code < 32 && it != '\n' && it != '\t' }) return true
+        return ACTION_INJECTION_PATTERNS.any { it.containsMatchIn(value) }
     }
 
     private fun executeIntent(intent: ToolIntent): ToolResult? {
@@ -373,6 +531,11 @@ class ToolExecutor(
     }
 
     companion object {
+        private val ACTION_INJECTION_PATTERNS = listOf(
+            Regex("""[`;]|&&|\|\|"""),
+            Regex("""\b(rm\s+-rf|DROP\s+TABLE|DELETE\s+FROM|SELECT\s+\*|Runtime\.getRuntime|ProcessBuilder|eval\()\b""", RegexOption.IGNORE_CASE)
+        )
+
         fun createAndroidDefault(context: Context): ToolExecutor {
             val appCtx = context.applicationContext
             val contactRepo = com.eve.assistant.calling.repository.AndroidContactRepository(appCtx)
