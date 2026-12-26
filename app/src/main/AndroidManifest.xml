@@ -89,11 +89,12 @@
                 android:value="true" />
         </service>
 
-        <!-- Phase 4: Wake word foreground service -->
+        <!-- Phase 4: Wake word foreground service isolated in dedicated :wakeword process so native ONNX aborts cannot crash main UI -->
         <service
             android:name=".wakeword.WakeWordService"
             android:exported="false"
-            android:foregroundServiceType="microphone" />
+            android:foregroundServiceType="microphone"
+            android:process=":wakeword" />
 
         <!-- Phase 4 Notification Assistant (explicit system NotificationListenerService opt-in) -->
         <service
