@@ -15,6 +15,7 @@ import com.eve.assistant.data.local.AssistantPreferencesStore
 import com.eve.assistant.data.local.ConversationMemoryStore
 import com.eve.assistant.data.local.InMemoryAssistantPreferencesStore
 import com.eve.assistant.data.local.InMemoryConversationMemoryStore
+import com.eve.assistant.data.local.SemanticMemory
 import com.eve.assistant.data.local.SemanticMemoryStore
 import com.eve.assistant.data.local.SharedPreferencesConversationMemoryStore
 import com.eve.assistant.data.local.SharedPreferencesSemanticMemoryStore
@@ -22,7 +23,13 @@ import com.eve.assistant.data.model.AiErrorKind
 import com.eve.assistant.data.model.AssistantResult
 import com.eve.assistant.data.repository.AssistantRepository
 import com.eve.assistant.data.repository.DefaultAssistantRepository
+import com.eve.assistant.tasks.TaskOrchestrator
+import com.eve.assistant.tasks.TaskOrchestratorProvider
+import com.eve.assistant.tasks.TaskPlanner
+import com.eve.assistant.tools.IntentClassifier
 import com.eve.assistant.tools.ToolExecutor
+import com.eve.assistant.tools.ToolIntent
+import com.eve.assistant.tools.ToolResult
 import com.eve.assistant.ui.history.HistorySession
 import com.eve.assistant.wakeword.VoiceSessionManager
 import com.eve.assistant.wakeword.WakeWordManager
@@ -53,7 +60,9 @@ class HomeViewModel(
     private var toolExecutor: ToolExecutor? = null,
     private var memoryStore: ConversationMemoryStore = InMemoryConversationMemoryStore(),
     private var preferencesStore: AssistantPreferencesStore = InMemoryAssistantPreferencesStore(),
-    private var semanticMemoryStore: SemanticMemoryStore? = null
+    private var semanticMemoryStore: SemanticMemoryStore? = null,
+    private var taskPlanner: TaskPlanner = TaskPlanner(),
+    private var taskOrchestrator: TaskOrchestrator? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -69,6 +78,7 @@ class HomeViewModel(
     private var aiJob: Job? = null
     private var micHandoffJob: Job? = null
     private var prefsJob: Job? = null
+    private var taskPlanJob: Job? = null
     private var continuousListenJob: Job? = null
     private var conversationSummary: String? = null
     private var isTestUtteranceActive: Boolean = false
@@ -80,6 +90,7 @@ class HomeViewModel(
         speechManager?.let { bindSpeechManager(it) }
         ttsManager?.let { bindTtsManager(it) }
         bindPreferencesStore(preferencesStore)
+        taskOrchestrator?.let { bindTaskOrchestrator(it) }
     }
 
     /**
@@ -118,9 +129,61 @@ class HomeViewModel(
         if (toolExecutor == null) {
             toolExecutor = ToolExecutor.createAndroidDefault(ctx)
         }
+        if (taskOrchestrator == null) {
+            val orchestrator = TaskOrchestratorProvider.getOrchestrator(ctx, toolExecutor)
+            taskOrchestrator = orchestrator
+            bindTaskOrchestrator(orchestrator)
+        }
         if (memoryStore is InMemoryConversationMemoryStore) {
             memoryStore = SharedPreferencesConversationMemoryStore(ctx)
         }
+    }
+
+    private fun bindTaskOrchestrator(orchestrator: TaskOrchestrator) {
+        taskPlanJob?.cancel()
+        taskPlanJob = orchestrator.activePlan
+            .onEach { plan ->
+                _uiState.update { it.copy(activeTaskPlan = plan) }
+            }
+            .launchIn(viewModelScope)
+    }
+
+    fun confirmActiveTaskStep() {
+        val orchestrator = taskOrchestrator ?: return
+        val outcome = orchestrator.confirmActiveStep()
+        presentLocalOutcome("Task step", outcome)
+    }
+
+    fun cancelActiveTaskPlan() {
+        val orchestrator = taskOrchestrator ?: return
+        val outcome = orchestrator.cancelPlan()
+        presentLocalOutcome("Cancel task", outcome)
+    }
+
+    private fun presentLocalOutcome(query: String, toolResult: ToolResult) {
+        val statusLabel = if (toolResult.requiresConfirmation) {
+            "Awaiting confirmation..."
+        } else {
+            "Local Tool: ${toolResult.toolId}"
+        }
+        if (!toolResult.requiresConfirmation && toolResult.toolId !in PRIVATE_LOCAL_TOOL_IDS) {
+            recordExchange(query, toolResult.spokenResponse)
+        }
+        _uiState.update {
+            it.copy(
+                eveState = EveState.IDLE,
+                lastUserQuery = query,
+                lastInteractionTime = formatCurrentTime(),
+                lastEveResponse = toolResult.spokenResponse,
+                activeProvider = "device-tool",
+                activeModel = toolResult.toolId,
+                providerLatencyMs = 0,
+                fallbackCount = 0,
+                statusMessage = statusLabel,
+                errorMessage = null
+            )
+        }
+        ttsManager?.speak(toolResult.spokenResponse)
     }
 
     private fun bindPreferencesStore(store: AssistantPreferencesStore) {
@@ -258,57 +321,141 @@ class HomeViewModel(
 
     fun processAiQuery(query: String) {
         aiJob?.cancel()
-        aiJob = viewModelScope.launch {
+        _uiState.update {
+            it.copy(
+                eveState = EveState.THINKING,
+                statusMessage = "Synthesizing answer...",
+                pendingCloudMemoryConsent = null
+            )
+        }
+
+        // 1. If a multi-step TaskOrchestrator plan is waiting for user approval, handle confirm/cancel first
+        if (taskOrchestrator?.hasAwaitingConfirmation() == true) {
+            when (IntentClassifier().classify(query, hasPendingConfirmation = true)) {
+                ToolIntent.ConfirmPendingAction -> {
+                    val outcome = taskOrchestrator!!.confirmActiveStep()
+                    presentLocalOutcome(query, outcome)
+                    return
+                }
+                ToolIntent.CancelPendingAction -> {
+                    val outcome = taskOrchestrator!!.cancelPlan()
+                    presentLocalOutcome(query, outcome)
+                    return
+                }
+                else -> Unit
+            }
+        }
+
+        // 2. Multi-step / goal-driven task planning runs BEFORE single-step regexes (unless confirming a tool action)
+        if (toolExecutor != null && taskOrchestrator != null && toolExecutor?.hasPendingConfirmation() != true) {
+            val plannedTask = taskPlanner.planFromUserQuery(query)
+            if (plannedTask != null) {
+                val outcome = taskOrchestrator!!.startPlan(plannedTask)
+                presentLocalOutcome(query, outcome)
+                return
+            }
+        }
+
+        // 3. Single-step local tools & follow-up disambiguation
+        val toolResult = toolExecutor?.tryHandle(query)
+        if (toolResult != null) {
+            presentLocalOutcome(query, toolResult)
+            return
+        }
+
+        // 4. Low-confidence ambiguous local commands -> ask clarification instead of calling cloud AI
+        val confidenceCheck = IntentClassifier().classifyWithConfidence(query)
+        val clarification = confidenceCheck.clarificationQuestion
+        if (clarification != null && confidenceCheck.confidence < 0.5f) {
             _uiState.update {
                 it.copy(
-                    eveState = EveState.THINKING,
-                    statusMessage = "Synthesizing answer..."
+                    eveState = EveState.IDLE,
+                    lastUserQuery = query,
+                    lastInteractionTime = formatCurrentTime(),
+                    lastEveResponse = clarification,
+                    activeProvider = "device-tool",
+                    activeModel = "clarification",
+                    statusMessage = "Clarification needed",
+                    errorMessage = null
                 )
             }
+            ttsManager?.speak(clarification)
+            return
+        }
 
-            // Phase 5: Route device info, device action, and local notes commands locally first
-            val toolResult = toolExecutor?.tryHandle(query)
-            if (toolResult != null) {
-                val statusLabel = if (toolResult.requiresConfirmation) {
-                    "Awaiting confirmation..."
-                } else {
-                    "Local Tool: ${toolResult.toolId}"
-                }
-
-                if (!toolResult.requiresConfirmation && toolResult.toolId != "do_not_remember") {
-                    recordExchange(query, toolResult.spokenResponse)
-                }
-
-                _uiState.update {
-                    it.copy(
-                        lastUserQuery = query,
-                        lastInteractionTime = formatCurrentTime(),
-                        lastEveResponse = toolResult.spokenResponse,
-                        activeProvider = "device-tool",
-                        activeModel = toolResult.toolId,
-                        providerLatencyMs = 0,
-                        fallbackCount = 0,
-                        statusMessage = statusLabel,
-                        errorMessage = null
+        // Personal memories stay local on-device by default. Even when cloud memory sharing
+        // opt-in is enabled, EVE NEVER uploads memories automatically — it requires explicit,
+        // per-request informed selection before sending any matching memory to a cloud AI provider.
+        val currentPrefs = preferencesStore.preferences.value
+        val candidateMemories = if (currentPrefs.allowCloudMemorySharing) {
+            semanticMemoryStore?.relevant(query, limit = 3).orEmpty()
+        } else {
+            emptyList()
+        }
+        if (candidateMemories.isNotEmpty()) {
+            val prompt = "I found ${candidateMemories.size} local personal " +
+                "${if (candidateMemories.size == 1) "memory" else "memories"} relevant to this request. " +
+                "Select which items I may share, or choose ask without memories."
+            _uiState.update {
+                it.copy(
+                    eveState = EveState.IDLE,
+                    lastUserQuery = query,
+                    lastEveResponse = prompt,
+                    statusMessage = "Cloud memory consent required",
+                    errorMessage = null,
+                    pendingCloudMemoryConsent = CloudMemoryConsentRequest(
+                        query = query,
+                        candidateMemories = candidateMemories,
+                        selectedMemoryIds = emptySet()
                     )
-                }
-                ttsManager?.speak(toolResult.spokenResponse)
-                return@launch
+                )
             }
+            ttsManager?.speak(prompt)
+            return
+        }
 
-            // Personal memories stay local on-device by default and are never included in cloud AI requests
-            // unless the user explicitly enables cloud memory sharing in Personal Memory Vault settings.
-            val currentPrefs = preferencesStore.preferences.value
-            val approvedFacts = if (currentPrefs.allowCloudMemorySharing) {
-                semanticMemoryStore?.relevant(query, limit = 3).orEmpty()
+        dispatchCloudQuery(query = query, approvedMemories = emptyList())
+    }
+
+    fun toggleCloudMemorySelection(memoryId: String) {
+        _uiState.update { state ->
+            val pending = state.pendingCloudMemoryConsent ?: return@update state
+            if (pending.candidateMemories.none { it.id == memoryId }) return@update state
+            val updatedIds = if (memoryId in pending.selectedMemoryIds) {
+                pending.selectedMemoryIds - memoryId
             } else {
-                emptyList()
+                pending.selectedMemoryIds + memoryId
             }
-            val factContext = if (approvedFacts.isEmpty()) emptyList() else listOf(
+            state.copy(pendingCloudMemoryConsent = pending.copy(selectedMemoryIds = updatedIds))
+        }
+    }
+
+    fun confirmCloudMemoryConsent(shareSelected: Boolean) {
+        val pending = _uiState.value.pendingCloudMemoryConsent ?: return
+        // One-shot per-request consent: clear immediately so authorization never carries forward.
+        _uiState.update {
+            it.copy(
+                pendingCloudMemoryConsent = null,
+                eveState = EveState.THINKING,
+                statusMessage = "Synthesizing answer..."
+            )
+        }
+        val approved = if (shareSelected) {
+            pending.candidateMemories.filter { it.id in pending.selectedMemoryIds }
+        } else {
+            emptyList()
+        }
+        dispatchCloudQuery(query = pending.query, approvedMemories = approved)
+    }
+
+    private fun dispatchCloudQuery(query: String, approvedMemories: List<SemanticMemory>) {
+        aiJob = viewModelScope.launch {
+            val currentPrefs = preferencesStore.preferences.value
+            val factContext = if (approvedMemories.isEmpty()) emptyList() else listOf(
                 com.eve.assistant.data.model.ChatMessage(
                     role = "system",
-                    content = "User-approved persistent facts, use only when relevant: " +
-                        approvedFacts.joinToString("; ") { "${it.category.displayName}: ${it.text}" }
+                    content = "User-consented context for this request only: " +
+                        approvedMemories.joinToString("; ") { "${it.category.displayName}: ${it.text}" }
                 )
             )
             val result = assistantRepository.interact(
@@ -329,13 +476,22 @@ class HomeViewModel(
                     val resp = result.response
                     resp.conversationSummary?.let { conversationSummary = it }
 
-                    // Route optional backend-suggested structured action strictly through registered local tools
-                    val structuredOutcome = resp.action?.let { toolExecutor?.handleStructuredAction(it) }
+                    // Route optional backend-suggested multi-step plan or single action strictly through local allowlist
+                    val plannedFromCloud = if (resp.planSteps.isNotEmpty() && taskOrchestrator != null) {
+                        taskPlanner.planFromBackendSteps(query, resp.text, resp.planSteps)
+                            ?.let { taskOrchestrator!!.startPlan(it) }
+                    } else {
+                        null
+                    }
+                    val structuredOutcome = plannedFromCloud
+                        ?: resp.action?.let { toolExecutor?.handleStructuredAction(it) }
                     val finalReplyText = when {
                         structuredOutcome != null -> structuredOutcome.spokenResponse
                         else -> resp.text
                     }
-                    if (structuredOutcome == null || !structuredOutcome.requiresConfirmation) {
+                    if (structuredOutcome == null ||
+                        (!structuredOutcome.requiresConfirmation && structuredOutcome.toolId !in PRIVATE_LOCAL_TOOL_IDS)
+                    ) {
                         recordExchange(query, finalReplyText)
                     }
 
@@ -348,6 +504,7 @@ class HomeViewModel(
                     _uiState.update {
                         it.copy(
                             connectionStatus = ConnectionStatus.CONNECTED,
+                            eveState = EveState.IDLE,
                             lastEveResponse = finalReplyText,
                             activeProvider = resp.provider,
                             activeModel = resp.model,
@@ -392,7 +549,9 @@ class HomeViewModel(
             is TtsEvent.Done -> {
                 val shouldContinue = preferencesStore.preferences.value.isContinuousListeningEnabled &&
                     !isTestUtteranceActive &&
-                    WakeWordManager.state.value == WakeWordState.IDLE
+                    (WakeWordManager.state.value == WakeWordState.IDLE ||
+                        WakeWordManager.state.value == WakeWordState.UNAVAILABLE ||
+                        WakeWordManager.state.value == WakeWordState.ERROR)
                 isTestUtteranceActive = false
 
                 _uiState.update {
@@ -500,6 +659,10 @@ class HomeViewModel(
                     errorMessage = "Speech recognition service is not available on this device"
                 )
             }
+            return
+        }
+        if (_uiState.value.eveState == EveState.LISTENING) {
+            // Avoid launching duplicate microphone sessions if wake word & touch collide
             return
         }
 
@@ -627,6 +790,7 @@ class HomeViewModel(
     override fun onCleared() {
         super.onCleared()
         prefsJob?.cancel()
+        taskPlanJob?.cancel()
         speechJob?.cancel()
         ttsJob?.cancel()
         aiJob?.cancel()
@@ -681,7 +845,8 @@ class HomeViewModel(
             AiErrorKind.BACKEND_CONNECTION_ERROR -> ClassifiedAiError(
                 statusMessage = "Backend Connection Error",
                 errorMessage = cleanMessage,
-                spokenMessage = "I cannot connect to the EVE backend server. Please verify the backend is running and ADB reverse is active.",
+                spokenMessage = "I cannot connect to the EVE backend server right now. " +
+                    OFFLINE_CAPABILITIES_HINT,
                 connectionStatus = ConnectionStatus.OFFLINE
             )
             AiErrorKind.HTTP_ERROR -> ClassifiedAiError(
@@ -705,7 +870,8 @@ class HomeViewModel(
             AiErrorKind.ALL_PROVIDERS_EXHAUSTED -> ClassifiedAiError(
                 statusMessage = "All Providers Unavailable",
                 errorMessage = cleanMessage + fallbackSummary,
-                spokenMessage = "I apologize, but all zero-cost AI providers are currently unavailable or in rate-limit cooldown. Please try again shortly.",
+                spokenMessage = "All zero-cost cloud AI providers are currently unavailable or in cooldown. " +
+                    OFFLINE_CAPABILITIES_HINT,
                 connectionStatus = ConnectionStatus.CONNECTED
             )
             AiErrorKind.UNEXPECTED_RESPONSE -> ClassifiedAiError(
@@ -736,6 +902,7 @@ class HomeViewModel(
         return when {
             categories.all { it == "AUTH_ERROR" } -> AiErrorKind.PROVIDER_AUTH_ERROR
             categories.all { it == "RATE_LIMIT" } -> AiErrorKind.PROVIDER_RATE_LIMIT
+            categories.all { it == "NETWORK_ERROR" || it == "TIMEOUT" } -> AiErrorKind.ALL_PROVIDERS_EXHAUSTED
             result.fallbackHistory.size >= 2 -> AiErrorKind.ALL_PROVIDERS_EXHAUSTED
             else -> AiErrorKind.HTTP_ERROR
         }
@@ -752,5 +919,18 @@ class HomeViewModel(
 
     private fun formatCurrentTime(): String {
         return SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
+    }
+
+    companion object {
+        private const val OFFLINE_CAPABILITIES_HINT =
+            "Offline tools still work locally: date & time, battery, storage, flashlight, volume, contacts, call history, local memories, and reminders."
+
+        private val PRIVATE_LOCAL_TOOL_IDS = setOf(
+            "do_not_remember",
+            "search_memory",
+            "list_memories",
+            "notification_assistant",
+            "call_history"
+        )
     }
 }
