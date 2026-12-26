@@ -29,7 +29,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -52,6 +55,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.eve.assistant.tasks.TaskExecutionState
+import com.eve.assistant.tasks.TaskStepStatus
 import com.eve.assistant.ui.components.EveIcons
 import com.eve.assistant.ui.components.EveTopAppBar
 import com.eve.assistant.ui.components.GlassCard
@@ -81,6 +86,7 @@ import com.eve.assistant.ui.theme.TextTertiary
 fun HomeScreen(
     onNavigateToHistory: () -> Unit,
     onNavigateToSettings: () -> Unit,
+    onNavigateToTasks: () -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: HomeViewModel = viewModel()
 ) {
@@ -239,6 +245,176 @@ fun HomeScreen(
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
+
+                // 4.5 Per-Request Cloud Memory Sharing Consent Card (never auto-discloses memories)
+                AnimatedVisibility(
+                    visible = uiState.pendingCloudMemoryConsent != null,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
+                ) {
+                    uiState.pendingCloudMemoryConsent?.let { consent ->
+                        GlassCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 12.dp),
+                            shape = RoundedCornerShape(18.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "CLOUD MEMORY CONSENT REQUIRED",
+                                    color = ElectricCyan,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.sp
+                                )
+                                Text(
+                                    text = "Select which local memories may be sent to the AI provider for this single request. Declining keeps every memory strictly on-device.",
+                                    color = TextSecondary,
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp
+                                )
+                                consent.candidateMemories.forEach { memory ->
+                                    val isSelected = memory.id in consent.selectedMemoryIds
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { viewModel.toggleCloudMemorySelection(memory.id) }
+                                            .padding(vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Checkbox(
+                                            checked = isSelected,
+                                            onCheckedChange = { viewModel.toggleCloudMemorySelection(memory.id) },
+                                            colors = CheckboxDefaults.colors(
+                                                checkedColor = ElectricCyan,
+                                                checkmarkColor = SpaceBlack
+                                            )
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = memory.text,
+                                                color = TextPrimary,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                            Text(
+                                                text = memory.category.displayName,
+                                                color = TextTertiary,
+                                                fontSize = 10.sp
+                                            )
+                                        }
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { viewModel.confirmCloudMemoryConsent(shareSelected = false) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Ask Without Memories", fontSize = 12.sp, color = TextPrimary)
+                                    }
+                                    Button(
+                                        onClick = { viewModel.confirmCloudMemoryConsent(shareSelected = true) },
+                                        enabled = consent.selectedMemoryIds.isNotEmpty(),
+                                        modifier = Modifier.weight(1f),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = ElectricCyan,
+                                            contentColor = SpaceBlack
+                                        )
+                                    ) {
+                                        Text("Share (${consent.selectedMemoryIds.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4.6 Active Multi-Step Task Plan Card
+                AnimatedVisibility(
+                    visible = uiState.activeTaskPlan != null,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
+                ) {
+                    uiState.activeTaskPlan?.let { plan ->
+                        val completedSteps = plan.steps.count { it.status == TaskStepStatus.COMPLETED }
+                        GlassCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 12.dp),
+                            shape = RoundedCornerShape(18.dp),
+                            onClick = onNavigateToTasks
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "ACTIVE TASK PLAN ($completedSteps/${plan.steps.size})",
+                                        color = ElectricCyan,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.sp
+                                    )
+                                    Text(
+                                        text = "Open Dashboard",
+                                        color = ElectricCyan,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.clickable(onClick = onNavigateToTasks)
+                                    )
+                                }
+                                Text(
+                                    text = plan.title,
+                                    color = TextPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                plan.currentActionableStep()?.let { step ->
+                                    Text(
+                                        text = step.confirmationPrompt ?: step.description,
+                                        color = TextSecondary,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = viewModel::cancelActiveTaskPlan,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Cancel Task", fontSize = 12.sp, color = StateError)
+                                    }
+                                    if (plan.state == TaskExecutionState.AWAITING_CONFIRMATION) {
+                                        Button(
+                                            onClick = viewModel::confirmActiveTaskStep,
+                                            modifier = Modifier.weight(1f),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = ElectricCyan,
+                                                contentColor = SpaceBlack
+                                            )
+                                        ) {
+                                            Text("Approve Step", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // 5. Conversation Preview Card
                 GlassCard(
