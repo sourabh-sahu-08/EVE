@@ -34,6 +34,12 @@ const CONFIRMATION_REQUIRED_ACTIONS: ReadonlySet<AllowedActionType> = new Set([
 ]);
 
 const ACTION_TAG_REGEX = /<eve_action>\s*([\s\S]*?)\s*<\/eve_action>/i;
+const ACTION_TAG_GLOBAL_REGEX = /<eve_action>\s*[\s\S]*?\s*<\/eve_action>/gi;
+const PLAN_TAG_REGEX = /<eve_plan>\s*([\s\S]*?)\s*<\/eve_plan>/i;
+const PLAN_TAG_GLOBAL_REGEX = /<eve_plan>\s*[\s\S]*?\s*<\/eve_plan>/gi;
+const MAX_PLAN_STEPS = 5;
+const FORBIDDEN_PARAM_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const CONTROL_CHAR_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
 const FORBIDDEN_PATTERNS = [
   /[`;]|&&|\|\|/,
   /\b(rm\s+-rf|DROP\s+TABLE|DELETE\s+FROM|SELECT\s+\*|Runtime\.getRuntime|ProcessBuilder|eval\()\b/i
@@ -42,20 +48,59 @@ const FORBIDDEN_PATTERNS = [
 export interface ParsedAssistantOutput {
   cleanText: string;
   action?: StructuredAction;
+  planSteps?: StructuredAction[];
 }
 
 /**
- * Extracts and strictly validates an optional structured <eve_action> payload
- * against the registered capability allowlist. Rejects arbitrary code/shell/SQL.
+ * Extracts and strictly validates optional structured <eve_action> and <eve_plan>
+ * payloads against the registered capability allowlist. Rejects arbitrary code/shell/SQL.
  */
 export class ActionValidator {
   static parseAndValidate(rawText: string): ParsedAssistantOutput {
-    const match = ACTION_TAG_REGEX.exec(rawText);
-    if (!match) {
-      return { cleanText: rawText.trim() };
+    const strippedAll = rawText
+      .replace(ACTION_TAG_GLOBAL_REGEX, '')
+      .replace(PLAN_TAG_GLOBAL_REGEX, '')
+      .trim();
+
+    const planMatches = rawText.match(PLAN_TAG_GLOBAL_REGEX) || [];
+    if (planMatches.length === 1) {
+      const planMatch = PLAN_TAG_REGEX.exec(rawText);
+      if (planMatch) {
+        try {
+          const parsedPlan = JSON.parse(planMatch[1].trim());
+          if (parsedPlan && Array.isArray(parsedPlan.steps) && parsedPlan.steps.length > 0 && parsedPlan.steps.length <= MAX_PLAN_STEPS) {
+            const validatedSteps: StructuredAction[] = [];
+            for (const step of parsedPlan.steps) {
+              const valid = this.validateSingleObject(step);
+              if (!valid) {
+                return { cleanText: strippedAll || 'I could not validate the requested multi-step plan.' };
+              }
+              validatedSteps.push(valid);
+            }
+            return {
+              cleanText: strippedAll || 'Here is the step-by-step plan for your approval.',
+              planSteps: validatedSteps
+            };
+          }
+        } catch {
+          return { cleanText: strippedAll || rawText.trim() };
+        }
+      }
+    } else if (planMatches.length > 1) {
+      return { cleanText: strippedAll };
     }
 
-    const strippedText = rawText.replace(ACTION_TAG_REGEX, '').trim();
+    const allMatches = rawText.match(ACTION_TAG_GLOBAL_REGEX) || [];
+    const match = ACTION_TAG_REGEX.exec(rawText);
+    if (!match) {
+      return { cleanText: strippedAll };
+    }
+
+    const strippedText = strippedAll;
+    if (allMatches.length > 1) {
+      // Reject responses attempting to smuggle multiple <eve_action> blocks
+      return { cleanText: strippedText };
+    }
     const jsonCandidate = match[1].trim();
 
     let parsed: any;
@@ -65,13 +110,26 @@ export class ActionValidator {
       return { cleanText: strippedText || rawText.trim() };
     }
 
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const action = this.validateSingleObject(parsed);
+    if (!action) {
       return { cleanText: strippedText };
+    }
+
+    const fallbackText = action.clarificationQuestion || strippedText || 'Let me check that for you.';
+    return {
+      cleanText: strippedText || fallbackText,
+      action
+    };
+  }
+
+  private static validateSingleObject(parsed: any): StructuredAction | undefined {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return undefined;
     }
 
     const type = parsed.type as AllowedActionType;
     if (typeof type !== 'string' || !ALLOWED_ACTIONS.has(type)) {
-      return { cleanText: strippedText };
+      return undefined;
     }
 
     const rawParams = parsed.params && typeof parsed.params === 'object' && !Array.isArray(parsed.params)
@@ -80,12 +138,12 @@ export class ActionValidator {
 
     const cleanParams: Record<string, string | number | boolean> = {};
     for (const [k, v] of Object.entries(rawParams)) {
-      if (!/^[a-zA-Z0-9_]{1,32}$/.test(k)) continue;
+      if (FORBIDDEN_PARAM_KEYS.has(k) || !/^[a-zA-Z0-9_]{1,32}$/.test(k)) continue;
       if (typeof v === 'string') {
         const trimmed = v.trim();
-        if (trimmed.length === 0 || trimmed.length > 300) continue;
+        if (trimmed.length === 0 || trimmed.length > 300 || CONTROL_CHAR_REGEX.test(trimmed)) continue;
         if (FORBIDDEN_PATTERNS.some((pat) => pat.test(trimmed))) {
-          return { cleanText: strippedText };
+          return undefined;
         }
         cleanParams[k] = trimmed;
       } else if (typeof v === 'number' && Number.isFinite(v)) {
@@ -96,7 +154,7 @@ export class ActionValidator {
     }
 
     if (!this.hasRequiredParams(type, cleanParams)) {
-      return { cleanText: strippedText };
+      return undefined;
     }
 
     const clarification =
@@ -104,7 +162,7 @@ export class ActionValidator {
         ? parsed.clarificationQuestion.trim().slice(0, 240)
         : undefined;
 
-    const action: StructuredAction = {
+    return {
       type,
       params: cleanParams,
       // Policy enforcement: sensitive external actions ALWAYS require explicit confirmation
@@ -112,12 +170,6 @@ export class ActionValidator {
         ? true
         : Boolean(parsed.requiresConfirmation),
       clarificationQuestion: clarification
-    };
-
-    const fallbackText = clarification || strippedText || 'Let me check that for you.';
-    return {
-      cleanText: strippedText || fallbackText,
-      action
     };
   }
 
