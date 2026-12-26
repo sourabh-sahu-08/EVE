@@ -16,6 +16,9 @@ sealed interface WakeWordEvent {
     /** Non-fatal mic level update (RMS, 0–1 range) for UI feedback. */
     data class MicLevelChanged(val rms: Float) : WakeWordEvent
 
-    /** Error encountered — includes human-readable message. */
+    /** Recoverable error encountered — includes human-readable message. */
     data class Error(val message: String) : WakeWordEvent
+
+    /** Wake-word engine/model is unavailable; do not auto-retry. */
+    data class Unavailable(val reason: String) : WakeWordEvent
 }
