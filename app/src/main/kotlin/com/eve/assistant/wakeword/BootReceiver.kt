@@ -1,12 +1,16 @@
 package com.eve.assistant.wakeword
 
-import android.content.BroadcastReceiver
-import android.content.Context
-import android.content.Intent
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.eve.assistant.MainActivity
 import com.eve.assistant.R
 import com.eve.assistant.tools.AndroidReminderScheduler
@@ -31,13 +35,20 @@ class BootReceiver : BroadcastReceiver() {
         AndroidReminderScheduler(context).restoreAfterReboot()
 
         val settings = WakeWordSettings(context)
-        if (!settings.isAlwaysOnEnabled) return
+        if (!settings.isAlwaysOnEnabled || WakeWordCrashGuard.isUnavailable(context)) return
 
         // Post a notification — user must tap to reopen EVE and restart listening
         postRestartNotification(context)
     }
 
     private fun postRestartNotification(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.w(TAG, "Skipping boot notification — POST_NOTIFICATIONS not granted")
+            return
+        }
+
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(CHANNEL_ID, "EVE Boot Reminder", NotificationManager.IMPORTANCE_DEFAULT)
         nm.createNotificationChannel(channel)
@@ -60,7 +71,8 @@ class BootReceiver : BroadcastReceiver() {
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
 
-        nm.notify(NOTIF_ID, notif)
-        Log.i(TAG, "Boot restart notification posted")
+        runCatching { nm.notify(NOTIF_ID, notif) }
+            .onSuccess { Log.i(TAG, "Boot restart notification posted") }
+            .onFailure { Log.w(TAG, "Failed to post boot notification: ${it.message}") }
     }
 }
